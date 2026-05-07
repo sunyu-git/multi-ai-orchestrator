@@ -62,7 +62,8 @@ export function TaskForm({ onSubmit }: Props) {
           type="text"
           value={desc}
           onChange={handleChange}
-          placeholder="输入任务描述，例如：实现一个贪吃蛇游戏"
+          onKeyDown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) handleSubmit(e as any) }}
+          placeholder="输入任务描述，例如：实现一个贪吃蛇游戏（Ctrl+Enter 提交）"
           className="flex-1 px-4 py-2.5 rounded-lg bg-slate-800 border border-slate-600
                      text-slate-200 placeholder-slate-500 text-sm
                      focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
