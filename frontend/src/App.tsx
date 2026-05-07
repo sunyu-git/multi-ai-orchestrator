@@ -56,6 +56,51 @@ async function retryTask(taskId: number): Promise<Task | null> {
   return data.task
 }
 
+async function confirmReply(taskId: number, reply: string): Promise<Task | null> {
+  const res = await fetch(`${API_BASE}/tasks/${taskId}/confirm-reply`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ reply }),
+  })
+  if (!res.ok) {
+    console.error('[API] POST /tasks/confirm-reply 失败:', res.status, res.statusText)
+    return null
+  }
+  const data = await res.json()
+  return data.task
+}
+
+async function confirmSkip(taskId: number): Promise<Task | null> {
+  const res = await fetch(`${API_BASE}/tasks/${taskId}/confirm-skip`, {
+    method: 'POST',
+  })
+  if (!res.ok) {
+    console.error('[API] POST /tasks/confirm-skip 失败:', res.status, res.statusText)
+    return null
+  }
+  const data = await res.json()
+  return data.task
+}
+
+async function resumeTask(taskId: number): Promise<Task | null> {
+  const res = await fetch(`${API_BASE}/tasks/${taskId}/resume`, {
+    method: 'POST',
+  })
+  if (!res.ok) {
+    console.error('[API] POST /tasks/resume 失败:', res.status, res.statusText)
+    return null
+  }
+  const data = await res.json()
+  return data.task
+}
+
+async function deleteTask(taskId: number): Promise<boolean> {
+  const res = await fetch(`${API_BASE}/tasks/${taskId}/delete`, {
+    method: 'POST',
+  })
+  return res.ok
+}
+
 type Page = 'dashboard' | 'settings'
 
 export default function App() {
@@ -134,6 +179,34 @@ export default function App() {
     }
   }
 
+  const handleConfirmReply = async (taskId: number, reply: string) => {
+    const task = await confirmReply(taskId, reply)
+    if (task) {
+      setTasks((prev) => prev.map((t) => (t.id === taskId ? task : t)))
+    }
+  }
+
+  const handleConfirmSkip = async (taskId: number) => {
+    const task = await confirmSkip(taskId)
+    if (task) {
+      setTasks((prev) => prev.map((t) => (t.id === taskId ? task : t)))
+    }
+  }
+
+  const handleResume = async (taskId: number) => {
+    const task = await resumeTask(taskId)
+    if (task) {
+      setTasks((prev) => prev.map((t) => (t.id === taskId ? task : t)))
+    }
+  }
+
+  const handleDelete = async (taskId: number) => {
+    const ok = await deleteTask(taskId)
+    if (ok) {
+      setTasks((prev) => prev.filter((t) => t.id !== taskId))
+    }
+  }
+
   if (page === 'settings') {
     return <SettingsPage onBack={() => setPage('dashboard')} />
   }
@@ -169,8 +242,6 @@ export default function App() {
         </div>
       </header>
 
-      <TaskForm onSubmit={handleSubmit} />
-
       {loading ? (
         <div className="text-center py-20 text-slate-500">加载中...</div>
       ) : (
@@ -180,8 +251,16 @@ export default function App() {
           onTestPass={handleTestPass}
           onTestFail={handleTestFail}
           onRetry={handleRetry}
+          onConfirmReply={handleConfirmReply}
+          onConfirmSkip={handleConfirmSkip}
+          onResume={handleResume}
+          onDelete={handleDelete}
         />
       )}
+
+      <div className="mt-6">
+        <TaskForm onSubmit={handleSubmit} />
+      </div>
     </div>
   )
 }

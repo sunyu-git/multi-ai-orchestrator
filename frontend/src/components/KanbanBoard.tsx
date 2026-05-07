@@ -11,6 +11,7 @@ interface Column {
 const COLUMNS: Column[] = [
   { key: 'queued', title: '排队中', color: 'border-slate-500' },
   { key: 'planning', title: '规划中 (Claude)', color: 'border-blue-500' },
+  { key: 'confirming', title: '需求待确认', color: 'border-yellow-500' },
   { key: 'building', title: '构建中 (Codex)', color: 'border-amber-500' },
   { key: 'documenting', title: '文档中 (Writer)', color: 'border-purple-500' },
   { key: 'testing', title: '待测试', color: 'border-cyan-500' },
@@ -25,12 +26,20 @@ export function KanbanBoard({
   onTestPass,
   onTestFail,
   onRetry,
+  onConfirmReply,
+  onConfirmSkip,
+  onResume,
+  onDelete,
 }: {
   tasks: Task[]
   streams: Record<number, string>
   onTestPass: (taskId: number, notes: string) => Promise<void>
   onTestFail: (taskId: number, notes: string) => Promise<void>
   onRetry: (taskId: number) => Promise<void>
+  onConfirmReply?: (taskId: number, reply: string) => Promise<void>
+  onConfirmSkip?: (taskId: number) => Promise<void>
+  onResume?: (taskId: number) => Promise<void>
+  onDelete?: (taskId: number) => Promise<void>
 }) {
   const grouped = COLUMNS.map((col) => ({
     ...col,
@@ -38,7 +47,7 @@ export function KanbanBoard({
   }))
 
   return (
-    <div className="grid grid-cols-4 xl:grid-cols-8 gap-3">
+    <div className="grid grid-cols-3 md:grid-cols-5 xl:grid-cols-9 gap-3">
       {grouped.map((col) => (
         <div key={col.key} className="min-h-[200px]">
           <div className={`border-b-2 ${col.color} mb-3 pb-2`}>
@@ -61,6 +70,10 @@ export function KanbanBoard({
                   onTestPass={onTestPass}
                   onTestFail={onTestFail}
                   onRetry={onRetry}
+                  onConfirmReply={onConfirmReply}
+                  onConfirmSkip={onConfirmSkip}
+                  onResume={onResume}
+                  onDelete={onDelete}
                 />
               ))
             )}
