@@ -25,11 +25,12 @@ class ClaudeAdapter(BaseAgent):
 
     name = "claude"
 
-    def __init__(self, config: AgentConfig) -> None:
-        self.config = config
-        self.timeout = config.timeout
+    def __init__(self, config: AgentConfig | None = None) -> None:
+        from ..config import AgentConfig as _AC
+        self.config = config or _AC(path="claude", timeout=300, prompt_template="")
+        self.timeout = self.config.timeout
 
-    async def run(self, prompt: str) -> AgentResult:
+    async def run(self, prompt: str, on_chunk=None) -> AgentResult:
         start = time.monotonic()
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -50,7 +51,8 @@ class ClaudeAdapter(BaseAgent):
             if proc.returncode != 0:
                 err_msg = stderr.decode("utf-8", errors="replace").strip()
                 logger.error(
-                    "claude 退出码 %d: %s", proc.returncode, err_msg[:200]
+                    "退出码 %d: %s", proc.returncode, err_msg[:200],
+                    extra={"task_id": "-", "agent": "claude"},
                 )
                 return AgentResult(
                     success=False,
@@ -74,7 +76,7 @@ class ClaudeAdapter(BaseAgent):
 
         except asyncio.TimeoutError:
             duration = time.monotonic() - start
-            logger.error("claude 超时 (%ds)", self.timeout)
+            logger.error("超时 (%ds)", self.timeout, extra={"task_id": "-", "agent": "claude"})
             proc.kill()
             return AgentResult(
                 success=False,

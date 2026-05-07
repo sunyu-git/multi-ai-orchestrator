@@ -1,9 +1,19 @@
 import { useEffect, useRef, useCallback, useState } from 'react'
-import type { StateChangeMessage, Task } from '../types'
+import type { StateChangeMessage, AgentStreamMessage, Task } from '../types'
 
 const WS_URL = `ws://${window.location.hostname}:8000/ws`
 
-export function useWebSocket(onTaskUpdate: (task: Task) => void) {
+export interface StreamChunk {
+  task_id: number
+  agent: string
+  chunk: string
+  phase: string
+}
+
+export function useWebSocket(
+  onTaskUpdate: (task: Task) => void,
+  onStreamChunk?: (chunk: StreamChunk) => void,
+) {
   const wsRef = useRef<WebSocket | null>(null)
   const [connected, setConnected] = useState(false)
   const reconnectTimer = useRef<number | undefined>(undefined)
@@ -19,9 +29,18 @@ export function useWebSocket(onTaskUpdate: (task: Task) => void) {
 
     ws.onmessage = (event) => {
       try {
-        const msg: StateChangeMessage = JSON.parse(event.data)
-        if (msg.type === 'state_change') {
+        const data = JSON.parse(event.data)
+        if (data.type === 'state_change') {
+          const msg = data as StateChangeMessage
           onTaskUpdate(msg.task)
+        } else if (data.type === 'agent_stream' && onStreamChunk) {
+          const msg = data as AgentStreamMessage
+          onStreamChunk({
+            task_id: msg.task_id,
+            agent: msg.agent,
+            chunk: msg.chunk,
+            phase: msg.phase,
+          })
         }
       } catch {
         console.warn('[WS] 消息解析失败:', event.data)
@@ -34,10 +53,11 @@ export function useWebSocket(onTaskUpdate: (task: Task) => void) {
       reconnectTimer.current = window.setTimeout(connect, 3000)
     }
 
-    ws.onerror = () => {
+    ws.onerror = (event) => {
+      console.error('[WS] 连接错误:', event)
       ws.close()
     }
-  }, [onTaskUpdate])
+  }, [onTaskUpdate, onStreamChunk])
 
   useEffect(() => {
     connect()

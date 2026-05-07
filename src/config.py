@@ -10,9 +10,14 @@ from pydantic import BaseModel, Field
 
 class AgentConfig(BaseModel):
     """单个代理的配置"""
-    path: str
+    path: str = ""
     timeout: int = 300
     prompt_template: str = ""
+    api_key: str = ""
+    model: str = ""
+    base_url: str = ""
+    provider: str = ""
+    provider_type: str = "api"  # "api" or "subprocess"
 
 
 class OrchestratorConfig(BaseModel):
@@ -48,11 +53,13 @@ class AppConfig(BaseModel):
 
 
 _CONFIG: AppConfig | None = None
+_CONFIG_PATH: str = "config.yaml"
 
 
 def load_config(path: str | Path = "config.yaml") -> AppConfig:
     """加载并缓存配置"""
-    global _CONFIG
+    global _CONFIG, _CONFIG_PATH
+    _CONFIG_PATH = str(path)
     if _CONFIG is not None:
         return _CONFIG
     p = Path(path)
@@ -70,3 +77,25 @@ def get_config() -> AppConfig:
     if _CONFIG is None:
         return load_config()
     return _CONFIG
+
+
+def reload_config() -> AppConfig:
+    """从磁盘重新加载配置"""
+    global _CONFIG
+    _CONFIG = None
+    return load_config(_CONFIG_PATH)
+
+
+def save_config(config: AppConfig) -> None:
+    """将配置写回 config.yaml 并更新缓存"""
+    global _CONFIG
+    p = Path(_CONFIG_PATH)
+    data = config.model_dump(exclude_none=True)
+    with open(p, "w", encoding="utf-8") as f:
+        yaml.dump(data, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
+    _CONFIG = config
+
+
+def get_config_path() -> str:
+    """返回当前配置文件的路径"""
+    return _CONFIG_PATH

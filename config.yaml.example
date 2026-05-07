@@ -1,0 +1,39 @@
+agents:
+  claude:
+    path: claude
+    timeout: 300
+    prompt_template: "你是一个规划代理。给定这个任务：{description}。输出一个结构化的实现计划（markdown格式）。"
+    api_key: ''
+    model: ''
+    base_url: ''
+    provider: ''
+    provider_type: api
+  codex:
+    path: codex
+    timeout: 600
+    prompt_template: "实现这个计划：\n\n{plan}\n\n编写代码并输出。"
+    api_key: sk-your-api-key-here
+    model: deepseek-chat
+    base_url: https://api.deepseek.com
+    provider: deepseek
+    provider_type: api
+  writer:
+    path: writer
+    timeout: 300
+    prompt_template: "根据构建输出生成文档：{output}"
+    api_key: sk-your-api-key-here
+    model: deepseek-chat
+    base_url: https://api.deepseek.com
+    provider: deepseek
+    provider_type: api
+orchestrator:
+  max_retries: 2
+  poll_interval: 1.0
+database:
+  path: ./data/orchestrator.db
+server:
+  host: 127.0.0.1
+  port: 8000
+logging:
+  level: INFO
+  format: structured

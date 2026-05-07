@@ -36,3 +36,19 @@ class ConnectionManager:
                 disconnected.append(ws)
         for ws in disconnected:
             self._connections.remove(ws)
+
+    async def broadcast_stream(
+        self,
+        task_id: int,
+        agent: str,
+        chunk: str,
+        phase: str = "reasoning",
+    ) -> None:
+        """广播代理流式推理 token"""
+        await self.broadcast({
+            "type": "agent_stream",
+            "task_id": task_id,
+            "agent": agent,
+            "chunk": chunk,
+            "phase": phase,
+        })

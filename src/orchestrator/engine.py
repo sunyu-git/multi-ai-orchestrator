@@ -1,16 +1,16 @@
-"""编排引擎 - 任务轮询 + 顺序路由 + 重试逻辑"""
+"""编排引擎 - 严格串行队列 + 动态流水线 + 指数退避重试"""
 from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Callable, Awaitable, Optional
+from typing import Awaitable, Callable, Optional
 
-from ..agents.base import BaseAgent
+from ..agents.base import BaseAgent, StreamCallback
 from ..config import get_config
 from ..database import (
     create_task,
     get_active_task,
-    get_task,
+    get_next_version,
     recover_stale_tasks,
     update_task,
 )
@@ -22,32 +22,62 @@ logger = logging.getLogger(__name__)
 # 状态变更回调类型
 StateCallback = Callable[[Task], Awaitable[None]]
 
+# 流水线阶段映射：状态 → 代理名称
+_DEFAULT_PIPELINE = ["claude", "codex", "writer"]
+_STATE_TO_PIPELINE_INDEX: dict[TaskState, int] = {
+    TaskState.PLANNING: 0,
+    TaskState.BUILDING: 1,
+    TaskState.DOCUMENTING: 2,
+}
+# 每个阶段执行成功后的下一个状态
+_NEXT_STATE: dict[TaskState, TaskState] = {
+    TaskState.PLANNING: TaskState.BUILDING,
+    TaskState.BUILDING: TaskState.DOCUMENTING,
+    TaskState.DOCUMENTING: TaskState.TESTING,
+}
+# 每个阶段对应的 prompt 模板变量名
+_STAGE_PROMPT_KEY: dict[TaskState, str] = {
+    TaskState.PLANNING: "description",
+    TaskState.BUILDING: "plan",
+    TaskState.DOCUMENTING: "output",
+}
+
 
 class OrchestratorEngine:
-    """编排引擎：轮询任务，按 CLAUDE→CODEX 流水线执行"""
+    """编排引擎：严格串行队列，按流水线顺序执行多代理"""
 
     def __init__(
         self,
-        planner: BaseAgent,
-        builder: BaseAgent,
-        on_state_change: Optional[StateCallback] = None,
+        agents: dict[str, BaseAgent],
+        pipeline: list[str] | None = None,
+        on_state_change: StateCallback | None = None,
+        on_stream: StreamCallback | None = None,
     ) -> None:
-        self.planner = planner
-        self.builder = builder
+        self.agents = agents
+        self.pipeline = pipeline or _DEFAULT_PIPELINE
         self.on_state_change = on_state_change
+        self.on_stream = on_stream
         self._running = False
         self._task: Optional[asyncio.Task] = None
+        self._processing = False  # 严格串行锁
 
     async def start(self) -> None:
         """启动编排引擎"""
         cfg = get_config().orchestrator
         recovered = await recover_stale_tasks()
         if recovered:
-            logger.info("恢复了 %d 个中断的任务为 FAILED", recovered)
+            logger.info(
+                "恢复了 %d 个中断的任务为 FAILED", recovered,
+                extra={"task_id": "-", "agent": "engine"},
+            )
 
         self._running = True
         self._task = asyncio.create_task(self._loop(cfg.poll_interval))
-        logger.info("编排引擎已启动 (轮询间隔: %ds)", cfg.poll_interval)
+        logger.info(
+            "编排引擎已启动 (轮询间隔: %ds, 流水线: %s)",
+            cfg.poll_interval, " → ".join(self.pipeline),
+            extra={"task_id": "-", "agent": "engine"},
+        )
 
     async def stop(self) -> None:
         """停止编排引擎"""
@@ -58,108 +88,221 @@ class OrchestratorEngine:
                 await self._task
             except asyncio.CancelledError:
                 pass
-        logger.info("编排引擎已停止")
+        logger.info("编排引擎已停止", extra={"task_id": "-", "agent": "engine"})
 
     async def submit_task(self, description: str) -> Task:
         """提交新任务"""
         task = await create_task(description)
-        logger.info("新任务已提交: id=%d", task.id)
+        logger.info(
+            "新任务已提交",
+            extra={"task_id": str(task.id), "agent": "engine"},
+        )
         if self.on_state_change:
             await self.on_state_change(task)
         return task
 
     async def _loop(self, poll_interval: float) -> None:
-        """主轮询循环"""
+        """主轮询循环 - 严格串行，同一时间只处理一个任务"""
         while self._running:
             try:
+                # 如果正在处理任务，跳过本轮
+                if self._processing:
+                    await asyncio.sleep(poll_interval)
+                    continue
+
                 task = await get_active_task()
                 if task:
-                    await self._process(task)
+                    self._processing = True
+                    try:
+                        await self._process(task)
+                    finally:
+                        self._processing = False
                 else:
                     await asyncio.sleep(poll_interval)
             except asyncio.CancelledError:
                 break
             except Exception:
-                logger.exception("编排循环异常")
+                logger.exception(
+                    "编排循环异常",
+                    extra={"task_id": "-", "agent": "engine"},
+                )
+                self._processing = False
                 await asyncio.sleep(poll_interval)
 
     async def _process(self, task: Task) -> None:
         """处理单个任务的完整流水线"""
         cfg = get_config().orchestrator
+        tid = str(task.id)
+        _extra = lambda agent: {"task_id": tid, "agent": agent}
 
+        # QUEUED → PLANNING（进入流水线）
         if task.state == TaskState.QUEUED:
-            await self._run_phase(task, TaskState.PLANNING, self._plan)
-        elif task.state == TaskState.PLANNING:
-            # PLANNING 失败则重试或放弃
-            result = await self._plan(task)
+            task.transition(TaskState.PLANNING)
+            # 为任务生成对话ID
+            task.conversation_id = task.generate_conversation_id("claude")
+            await update_task(task)
+            if self.on_state_change:
+                await self.on_state_change(task)
+            logger.info("进入流水线，对话ID: %s", task.conversation_id, extra=_extra("engine"))
+            return
+
+        # 获取当前阶段对应的代理
+        pipeline_idx = _STATE_TO_PIPELINE_INDEX.get(task.state)
+        if pipeline_idx is None:
+            # TESTING/REPAIRING/DONE/FAILED 不在流水线中，跳过
+            return
+
+        if pipeline_idx >= len(self.pipeline):
+            logger.error(
+                "流水线索引 %d 超出范围 (pipeline=%s)",
+                pipeline_idx, self.pipeline,
+                extra=_extra("engine"),
+            )
+            return
+
+        agent_name = self.pipeline[pipeline_idx]
+        agent = self.agents.get(agent_name)
+        if not agent:
+            logger.error(
+                "代理 %s 未配置", agent_name,
+                extra=_extra("engine"),
+            )
+            task.error = f"代理 {agent_name} 未配置"
+            task.transition(TaskState.FAILED)
+            await update_task(task)
+            if self.on_state_change:
+                await self.on_state_change(task)
+            return
+
+        # 更新对话ID（每个阶段独立）
+        task.conversation_id = task.generate_conversation_id(agent_name)
+
+        # 构建 prompt
+        agent_cfg = get_config().agents.get(agent_name)
+        prompt_key = _STAGE_PROMPT_KEY.get(task.state, "description")
+        prompt_value = getattr(task, prompt_key, task.description) or task.description
+        if agent_cfg and agent_cfg.prompt_template:
+            try:
+                prompt = agent_cfg.prompt_template.format(**{prompt_key: prompt_value})
+            except KeyError:
+                prompt = prompt_value
+        else:
+            prompt = prompt_value
+
+        # 创建流式回调（如果配置了 on_stream）
+        stream_callback = None
+        if self.on_stream:
+
+            async def _stream_chunk(chunk: str, _tid=task.id, _agent=agent_name, _phase=task.state.value):
+                await self.on_stream(_tid, _agent, chunk, _phase)
+
+            stream_callback = _stream_chunk
+
+        # 执行代理（带指数退避重试）
+        logger.info(
+            "开始执行 %s (阶段: %s, 对话ID: %s)",
+            agent_name, task.state.value, task.conversation_id,
+            extra=_extra(agent_name),
+        )
+
+        result = await self._run_with_retry(
+            agent, prompt, stream_callback, task, agent_name, cfg, _extra
+        )
+
+        if result and result.success:
+            # 存储输出
+            setattr(task, prompt_key, result.output)
+            await self._save_output(task.id, f"{task.state.value}.md", result.output)
+
+            # 转换到下一阶段
+            next_state = _NEXT_STATE.get(task.state, TaskState.DONE)
+            task.transition(next_state)
+            await update_task(task)
+            if self.on_state_change:
+                await self.on_state_change(task)
+            logger.info(
+                "%s 完成，耗时 %.1fs，进入 %s",
+                agent_name, result.duration_seconds, next_state.value,
+                extra=_extra(agent_name),
+            )
+        elif result and not result.success:
+            # 重试耗尽，标记失败
+            task.error = f"{agent_name} 失败 (重试 {task.retries} 次): {result.error}"
+            task.transition(TaskState.FAILED)
+            await update_task(task)
+            if self.on_state_change:
+                await self.on_state_change(task)
+            logger.error(
+                "%s 最终失败: %s", agent_name, result.error,
+                extra=_extra(agent_name),
+            )
+
+    async def _run_with_retry(
+        self,
+        agent: BaseAgent,
+        prompt: str,
+        stream_callback,
+        task: Task,
+        agent_name: str,
+        cfg,
+        _extra,
+    ) -> AgentResult | None:
+        """带指数退避的重试逻辑"""
+        max_retries = cfg.max_retries
+        last_result = None
+
+        for attempt in range(max_retries + 1):
+            result = await agent.run(prompt, on_chunk=stream_callback)
+
             if result.success:
-                task.plan = result.output
-                task.transition(TaskState.BUILDING)
-                await update_task(task)
-                if self.on_state_change:
-                    await self.on_state_change(task)
-                logger.info("任务 %d 规划完成，进入构建", task.id)
-            else:
-                task.retries += 1
-                if task.retries >= cfg.max_retries:
-                    task.error = f"规划失败 (重试 {task.retries} 次): {result.error}"
-                    task.transition(TaskState.FAILED)
-                    await update_task(task)
-                    if self.on_state_change:
-                        await self.on_state_change(task)
-                    logger.error("任务 %d 规划最终失败: %s", task.id, result.error)
-                else:
-                    await update_task(task)
-                    logger.warning(
-                        "任务 %d 规划失败，重试 %d/%d",
-                        task.id, task.retries, cfg.max_retries,
-                    )
-        elif task.state == TaskState.BUILDING:
-            result = await self._build(task)
-            if result.success:
-                task.output = result.output
-                task.transition(TaskState.DONE)
-                await update_task(task)
-                if self.on_state_change:
-                    await self.on_state_change(task)
-                logger.info("任务 %d 构建完成 ✓", task.id)
-            else:
-                task.retries += 1
-                if task.retries >= cfg.max_retries:
-                    task.error = f"构建失败 (重试 {task.retries} 次): {result.error}"
-                    task.transition(TaskState.FAILED)
-                    await update_task(task)
-                    if self.on_state_change:
-                        await self.on_state_change(task)
-                    logger.error("任务 %d 构建最终失败: %s", task.id, result.error)
-                else:
-                    await update_task(task)
-                    logger.warning(
-                        "任务 %d 构建失败，重试 %d/%d",
-                        task.id, task.retries, cfg.max_retries,
-                    )
+                return result
 
-    async def _run_phase(
-        self, task: Task, target_state: TaskState, phase_fn: Callable
-    ) -> None:
-        """执行一个阶段：转换状态 → 执行 → 更新"""
-        task.transition(target_state)
-        await update_task(task)
-        if self.on_state_change:
-            await self.on_state_change(task)
+            last_result = result
+            task.retries = attempt + 1
 
-    async def _plan(self, task: Task) -> AgentResult:
-        """调用规划代理"""
-        cfg = get_config().agents.get("claude")
-        if not cfg:
-            return AgentResult(success=False, error="claude 代理未配置")
-        prompt = cfg.prompt_template.format(description=task.description)
-        return await self.planner.run(prompt)
+            # 判断是否为配置类错误（不可重试）
+            if self._is_config_error(result.error):
+                logger.error(
+                    "%s 配置错误，不重试: %s",
+                    agent_name, result.error,
+                    extra=_extra(agent_name),
+                )
+                return result
 
-    async def _build(self, task: Task) -> AgentResult:
-        """调用构建代理"""
-        cfg = get_config().agents.get("codex")
-        if not cfg:
-            return AgentResult(success=False, error="codex 代理未配置")
-        prompt = cfg.prompt_template.format(plan=task.plan or "")
-        return await self.builder.run(prompt)
+            # 网络类错误：指数退避重试
+            if attempt < max_retries:
+                delay = min(2 ** attempt, 30)  # 最大30秒
+                logger.warning(
+                    "%s 失败，%ds 后重试 (%d/%d): %s",
+                    agent_name, delay, attempt + 1, max_retries,
+                    str(result.error)[:200],
+                    extra=_extra(agent_name),
+                )
+                await asyncio.sleep(delay)
+
+        return last_result
+
+    @staticmethod
+    def _is_config_error(error: str | None) -> bool:
+        """判断是否为配置类错误（不应重试）"""
+        if not error:
+            return False
+        config_keywords = [
+            "Missing credentials",
+            "api_key",
+            "API key",
+            "authentication",
+            "Unauthorized",
+            "401",
+            "未配置",
+        ]
+        return any(kw.lower() in error.lower() for kw in config_keywords)
+
+    @staticmethod
+    async def _save_output(task_id: int, filename: str, content: str) -> None:
+        """将代理输出保存到磁盘文件 ./data/tasks/{id}/{filename}"""
+        from pathlib import Path
+
+        out_dir = Path(f"./data/tasks/{task_id}")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / filename).write_text(content, encoding="utf-8")
