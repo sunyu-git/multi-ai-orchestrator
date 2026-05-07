@@ -1,4 +1,4 @@
-export type TaskState = 'queued' | 'planning' | 'confirming' | 'building' | 'documenting' | 'testing' | 'repairing' | 'done' | 'failed'
+export type TaskState = 'queued' | 'planning' | 'confirming' | 'building' | 'testing' | 'documenting' | 'repairing' | 'paused' | 'done' | 'failed' | 'stopped'
 
 export interface Task {
   id: number
@@ -13,6 +13,9 @@ export interface Task {
   test_notes: string | null
   is_priority: boolean
   is_deleted: boolean
+  resume_state: TaskState | null
+  stage_started_at: string | null
+  eta_seconds: number | null
   created_at: string
   updated_at: string
 }

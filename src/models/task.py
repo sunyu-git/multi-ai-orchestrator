@@ -14,11 +14,13 @@ class TaskState(str, enum.Enum):
     PLANNING = "planning"
     CONFIRMING = "confirming"  # 需求待确认：规划代理需要用户补充信息
     BUILDING = "building"
+    TESTING = "testing"       # 用户验证（在文档撰写之前）
     DOCUMENTING = "documenting"
-    TESTING = "testing"
     REPAIRING = "repairing"
+    PAUSED = "paused"         # 用户暂停（非终态）
     DONE = "done"
     FAILED = "failed"
+    STOPPED = "stopped"       # 用户终止（终态）
 
 
 class Task(BaseModel):
@@ -35,6 +37,8 @@ class Task(BaseModel):
     test_notes: Optional[str] = None
     is_priority: bool = False
     is_deleted: bool = False  # 逻辑删除标记
+    resume_state: Optional[TaskState] = None  # 暂停前的状态，恢复时使用
+    stage_started_at: Optional[datetime] = None  # 当前阶段开始时间，用于ETA计算
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -70,13 +74,15 @@ class Task(BaseModel):
 
 # 合法的状态转换表
 _TRANSITIONS: dict[TaskState, set[TaskState]] = {
-    TaskState.QUEUED: {TaskState.PLANNING},
-    TaskState.PLANNING: {TaskState.CONFIRMING, TaskState.BUILDING, TaskState.FAILED},
-    TaskState.CONFIRMING: {TaskState.PLANNING, TaskState.BUILDING, TaskState.FAILED},
-    TaskState.BUILDING: {TaskState.DOCUMENTING, TaskState.FAILED},
-    TaskState.DOCUMENTING: {TaskState.TESTING, TaskState.FAILED},
-    TaskState.TESTING: {TaskState.DONE, TaskState.REPAIRING},
-    TaskState.REPAIRING: {TaskState.PLANNING, TaskState.FAILED},
-    TaskState.DONE: set(),
-    TaskState.FAILED: set(),
+    TaskState.QUEUED:       {TaskState.PLANNING, TaskState.STOPPED},
+    TaskState.PLANNING:     {TaskState.CONFIRMING, TaskState.BUILDING, TaskState.FAILED, TaskState.PAUSED, TaskState.STOPPED},
+    TaskState.CONFIRMING:   {TaskState.PLANNING, TaskState.BUILDING, TaskState.FAILED, TaskState.STOPPED},
+    TaskState.BUILDING:     {TaskState.TESTING, TaskState.FAILED, TaskState.PAUSED, TaskState.STOPPED},
+    TaskState.TESTING:      {TaskState.DOCUMENTING, TaskState.REPAIRING, TaskState.STOPPED},
+    TaskState.DOCUMENTING:  {TaskState.DONE, TaskState.FAILED, TaskState.PAUSED, TaskState.STOPPED},
+    TaskState.REPAIRING:    {TaskState.PLANNING, TaskState.FAILED, TaskState.STOPPED},
+    TaskState.PAUSED:       {TaskState.PLANNING, TaskState.BUILDING, TaskState.DOCUMENTING, TaskState.STOPPED},
+    TaskState.DONE:         set(),
+    TaskState.FAILED:       set(),
+    TaskState.STOPPED:      set(),
 }

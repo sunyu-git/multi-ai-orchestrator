@@ -62,6 +62,20 @@ async function resumeTask(taskId: number): Promise<Task | null> {
   return (await res.json()).task
 }
 
+async function pauseTask(taskId: number): Promise<Task | null> {
+  const res = await fetch(`${API_BASE}/tasks/${taskId}/pause`, { method: 'POST' })
+  if (!res.ok) return null
+  const data = await res.json()
+  return data.task || null
+}
+
+async function stopTask(taskId: number): Promise<Task | null> {
+  const res = await fetch(`${API_BASE}/tasks/${taskId}/stop`, { method: 'POST' })
+  if (!res.ok) return null
+  const data = await res.json()
+  return data.task || null
+}
+
 async function deleteTask(taskId: number): Promise<boolean> {
   const res = await fetch(`${API_BASE}/tasks/${taskId}/delete`, { method: 'POST' })
   return res.ok
@@ -127,16 +141,25 @@ export default function App() {
     const task = await resumeTask(taskId)
     if (task) setTasks((prev) => prev.map((t) => (t.id === taskId ? task : t)))
   }
+  const handlePause = async (taskId: number) => {
+    const task = await pauseTask(taskId)
+    if (task) setTasks((prev) => prev.map((t) => (t.id === taskId ? task : t)))
+  }
+  const handleStop = async (taskId: number) => {
+    const task = await stopTask(taskId)
+    if (task) setTasks((prev) => prev.map((t) => (t.id === taskId ? task : t)))
+  }
   const handleDelete = async (taskId: number) => {
     const ok = await deleteTask(taskId)
     if (ok) setTasks((prev) => prev.filter((t) => t.id !== taskId))
   }
 
   // 统计
-  const active = tasks.filter(t => ['planning', 'confirming', 'building', 'documenting'].includes(t.state)).length
-  const waiting = tasks.filter(t => ['queued', 'testing'].includes(t.state)).length
+  const active = tasks.filter(t => ['planning', 'confirming', 'building'].includes(t.state)).length
+  const waiting = tasks.filter(t => ['queued', 'testing', 'documenting'].includes(t.state)).length
+  const paused = tasks.filter(t => t.state === 'paused').length
   const done = tasks.filter(t => t.state === 'done').length
-  const failed = tasks.filter(t => t.state === 'failed').length
+  const failed = tasks.filter(t => t.state === 'failed' || t.state === 'stopped').length
 
   return (
     <div className="h-screen flex flex-col overflow-hidden">
@@ -190,6 +213,8 @@ export default function App() {
             onConfirmReply={handleConfirmReply}
             onConfirmSkip={handleConfirmSkip}
             onResume={handleResume}
+            onPause={handlePause}
+            onStop={handleStop}
             onDelete={handleDelete}
           />
         )}

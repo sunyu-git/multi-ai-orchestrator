@@ -33,6 +33,8 @@ class TaskRow(Base):
     test_notes = Column(Text, nullable=True)
     is_priority = Column(Integer, nullable=False, default=0)  # 0=普通, 1=优先
     is_deleted = Column(Integer, nullable=False, default=0)  # 0=正常, 1=已删除(回收站)
+    resume_state = Column(String(20), nullable=True)  # 暂停前的状态
+    stage_started_at = Column(DateTime, nullable=True)  # 当前阶段开始时间（ETA计算）
     created_at = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
     updated_at = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
 
@@ -100,6 +102,18 @@ async def _migrate_columns(conn) -> None:
     except Exception:
         pass
 
+    # 检查并添加 resume_state 列
+    try:
+        await conn.execute(text("ALTER TABLE tasks ADD COLUMN resume_state VARCHAR(20)"))
+    except Exception:
+        pass
+
+    # 检查并添加 stage_started_at 列
+    try:
+        await conn.execute(text("ALTER TABLE tasks ADD COLUMN stage_started_at TIMESTAMP"))
+    except Exception:
+        pass
+
 
 def get_session() -> AsyncSession:
     """获取数据库会话"""
@@ -139,6 +153,8 @@ def _row_to_task(row: TaskRow) -> Task:
         test_notes=row.test_notes,
         is_priority=bool(row.is_priority),
         is_deleted=bool(row.is_deleted),
+        resume_state=TaskState(row.resume_state) if row.resume_state else None,
+        stage_started_at=_ensure_utc(row.stage_started_at) if row.stage_started_at else None,
         created_at=_ensure_utc(row.created_at),
         updated_at=_ensure_utc(row.updated_at),
     )
@@ -180,6 +196,8 @@ async def update_task(task: Task) -> Task:
         row.test_notes = task.test_notes
         row.is_priority = int(task.is_priority)
         row.is_deleted = int(task.is_deleted)
+        row.resume_state = task.resume_state.value if task.resume_state else None
+        row.stage_started_at = task.stage_started_at
         row.updated_at = datetime.now(timezone.utc)
         await session.commit()
         await session.refresh(row)

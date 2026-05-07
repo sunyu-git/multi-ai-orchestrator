@@ -10,7 +10,7 @@ html, body, #root {
   color: #e2e8f0;
 }
 
-/* 滚动条样式 */
+/* ── 全局滚动条 ── */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -24,4 +24,72 @@ html, body, #root {
 }
 ::-webkit-scrollbar-thumb:hover {
   background: #475569;
+}
+
+/* ── 科技感主题：主工作区网格纹理 ── */
+.scifi-grid-bg {
+  background-image:
+    linear-gradient(rgba(30, 41, 59, 0.4) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(30, 41, 59, 0.4) 1px, transparent 1px);
+  background-size: 40px 40px;
+  background-position: center center;
+}
+
+/* ── 科技感：扫描线动画（用于活跃列） ── */
+@keyframes scanline {
+  0%   { top: -2px; opacity: 0; }
+  10%  { opacity: 1; }
+  90%  { opacity: 1; }
+  100% { top: calc(100% + 2px); opacity: 0; }
+}
+
+.scanline {
+  position: relative;
+  overflow: hidden;
+}
+.scanline::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, rgba(96, 165, 250, 0.4), transparent);
+  animation: scanline 4s linear infinite;
+  pointer-events: none;
+}
+
+/* ── 科技感：卡片悬浮光效 ── */
+@keyframes cardglow {
+  0%, 100% { box-shadow: 0 0 4px rgba(59, 130, 246, 0.15); }
+  50%      { box-shadow: 0 0 12px rgba(59, 130, 246, 0.35); }
+}
+.card-glow-active {
+  animation: cardglow 2s ease-in-out infinite;
+}
+
+/* ── 科技感：脉冲点（流式输出指示） ── */
+@keyframes pulselight {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50%      { opacity: 0.4; transform: scale(1.3); }
+}
+.pulse-dot {
+  animation: pulselight 1.2s ease-in-out infinite;
+}
+
+/* ── 右侧状态栏分区背景 ── */
+.sidebar-section-done {
+  background: linear-gradient(180deg, rgba(16, 185, 129, 0.06) 0%, transparent 100%);
+}
+.sidebar-section-paused {
+  background: linear-gradient(180deg, rgba(250, 204, 21, 0.06) 0%, transparent 100%);
+}
+.sidebar-section-failed {
+  background: linear-gradient(180deg, rgba(239, 68, 68, 0.06) 0%, transparent 100%);
+}
+
+/* ── 设置抽屉网格背景 ── */
+.settings-grid {
+  background-image:
+    radial-gradient(circle, rgba(71, 85, 105, 0.15) 1px, transparent 1px);
+  background-size: 20px 20px;
 }

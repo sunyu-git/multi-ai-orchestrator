@@ -51,10 +51,10 @@ function StatusBadge({ status }: { status: AgentStatus | undefined }) {
   }
   if (status.connected) {
     return (
-      <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-emerald-900/50 text-emerald-400 border border-emerald-800">
-        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-        已连接
-        {status.version && <span className="text-emerald-600 ml-0.5">{status.version}</span>}
+      <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-emerald-900/50 text-emerald-400 border border-emerald-800 max-w-full">
+        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+        <span className="shrink-0">已连接</span>
+        {status.version && <span className="text-emerald-600 ml-0.5 truncate max-w-[160px]" title={status.version}>{status.version}</span>}
       </span>
     )
   }
@@ -248,8 +248,8 @@ function AgentForm({
         </div>
         <div className="flex items-center gap-2">
           <StatusBadge status={status} />
-          <span className="text-xs text-slate-500 font-mono">{activeModel}</span>
-          <span className={`text-slate-500 transition-transform ${expanded ? 'rotate-180' : ''}`}>▾</span>
+          <span className="text-xs text-slate-500 font-mono truncate max-w-[140px]" title={activeModel}>{activeModel}</span>
+          <span className={`text-slate-500 transition-transform shrink-0 ${expanded ? 'rotate-180' : ''}`}>▾</span>
         </div>
       </button>
 
@@ -409,7 +409,7 @@ export function SettingsDrawer({ open, onClose }: { open: boolean; onClose: () =
       {/* 遮罩 */}
       <div className="fixed inset-0 z-40 bg-black/40 backdrop-blur-sm" onClick={onClose} />
       {/* 抽屉 */}
-      <div className="fixed right-0 top-0 bottom-0 z-50 w-[480px] max-w-[90vw] bg-slate-900 border-l border-slate-700 flex flex-col shadow-2xl">
+      <div className="fixed right-0 top-0 bottom-0 z-50 w-[560px] max-w-[90vw] bg-slate-900 border-l border-slate-700 flex flex-col shadow-2xl">
 
         {/* 头部 */}
         <div className="shrink-0 px-5 py-4 border-b border-slate-800">

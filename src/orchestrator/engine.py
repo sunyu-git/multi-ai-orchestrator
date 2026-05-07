@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime, timezone
 from typing import Awaitable, Callable, Optional
 
 from ..agents.base import BaseAgent, StreamCallback
@@ -10,6 +11,7 @@ from ..config import get_config
 from ..database import (
     create_task,
     get_active_task,
+    get_task,
     recover_stale_tasks,
     update_task,
 )
@@ -28,12 +30,78 @@ _STATE_TO_PIPELINE_INDEX: dict[TaskState, int] = {
     TaskState.BUILDING: 1,
     TaskState.DOCUMENTING: 2,
 }
-# 每个阶段执行成功后的下一个状态
+# 流水线顺序已重排：PLANNING → BUILDING → TESTING → DOCUMENTING → DONE
+# TESTING 是用户驱动状态，非代理执行
 _NEXT_STATE: dict[TaskState, TaskState] = {
     TaskState.PLANNING: TaskState.BUILDING,
-    TaskState.BUILDING: TaskState.DOCUMENTING,
-    TaskState.DOCUMENTING: TaskState.TESTING,
+    TaskState.BUILDING: TaskState.TESTING,      # 构建完成后进入测试
+    TaskState.DOCUMENTING: TaskState.DONE,       # 文档完成后直接完成
 }
+# 用户驱动状态（引擎跳过，等待用户操作）
+class InterruptException(Exception):
+    """用户中断异常（暂停/终止）"""
+    pass
+
+
+_USER_DRIVEN_STATES = {TaskState.TESTING, TaskState.REPAIRING, TaskState.CONFIRMING, TaskState.PAUSED}
+
+# ETA 历史耗时记录（内存滑动窗口，重启后清空）
+_STAGE_HISTORY: dict[str, list[float]] = {}
+_PIPELINE_ORDER_ETA = [
+    (TaskState.PLANNING, "claude"),
+    (TaskState.BUILDING, "codex"),
+    (TaskState.DOCUMENTING, "writer"),
+]
+
+
+def record_stage_duration(agent_name: str, duration: float) -> None:
+    """记录阶段执行耗时（最近10次滑动窗口）"""
+    if agent_name not in _STAGE_HISTORY:
+        _STAGE_HISTORY[agent_name] = []
+    _STAGE_HISTORY[agent_name].append(duration)
+    if len(_STAGE_HISTORY[agent_name]) > 10:
+        _STAGE_HISTORY[agent_name] = _STAGE_HISTORY[agent_name][-10:]
+
+
+def _get_stage_estimate(agent_name: str) -> float:
+    """基于历史数据或配置估算单个代理阶段耗时"""
+    history = _STAGE_HISTORY.get(agent_name, [])
+    if history:
+        return sum(history) / len(history) * 1.2  # 20%缓冲
+    agents_cfg = get_config().agents
+    agent_cfg = agents_cfg.get(agent_name)
+    if agent_cfg:
+        return agent_cfg.timeout * 0.6
+    return 180  # 默认3分钟
+
+
+def compute_eta(task: Task) -> int:
+    """计算任务剩余预估耗时（秒）。返回 -1 表示无法预估。"""
+    agents_cfg = get_config().agents
+    total = 0
+    found_current = False
+
+    for state, agent_name in _PIPELINE_ORDER_ETA:
+        if not found_current:
+            if task.state == state:
+                found_current = True
+            else:
+                continue
+
+        if task.state == state and task.stage_started_at:
+            agent_cfg = agents_cfg.get(agent_name)
+            timeout = agent_cfg.timeout if agent_cfg else 300
+            elapsed = (datetime.now(timezone.utc) - task.stage_started_at).total_seconds()
+            remaining = max(10, timeout - elapsed)
+            total += remaining
+        else:
+            total += _get_stage_estimate(agent_name)
+
+    if task.state == TaskState.QUEUED:
+        for _, agent_name in _PIPELINE_ORDER_ETA:
+            total += _get_stage_estimate(agent_name)
+
+    return int(total) if total > 0 else -1
 # 每个阶段对应的 prompt 模板变量名
 _STAGE_PROMPT_KEY: dict[TaskState, str] = {
     TaskState.PLANNING: "description",
@@ -59,6 +127,9 @@ class OrchestratorEngine:
         self._running = False
         self._task: Optional[asyncio.Task] = None
         self._processing = False  # 严格串行锁
+        self._interrupt_event: asyncio.Event | None = None
+        self._interrupt_reason: str | None = None
+        self._processing_task_id: int | None = None
 
     async def start(self) -> None:
         """启动编排引擎"""
@@ -149,11 +220,15 @@ class OrchestratorEngine:
         tid = str(task.id)
         _extra = lambda agent: {"task_id": tid, "agent": agent}
 
+        # 用户驱动状态：跳过（等待用户操作）
+        if task.state in _USER_DRIVEN_STATES:
+            return
+
         # QUEUED → PLANNING（进入流水线）
         if task.state == TaskState.QUEUED:
             task.transition(TaskState.PLANNING)
-            # 为任务生成对话ID
             task.conversation_id = task.generate_conversation_id("claude")
+            task.stage_started_at = datetime.now(timezone.utc)
             await update_task(task)
             if self.on_state_change:
                 await self.on_state_change(task)
@@ -163,7 +238,6 @@ class OrchestratorEngine:
         # 获取当前阶段对应的代理
         pipeline_idx = _STATE_TO_PIPELINE_INDEX.get(task.state)
         if pipeline_idx is None:
-            # TESTING/REPAIRING/DONE/FAILED 不在流水线中，跳过
             return
 
         if pipeline_idx >= len(self.pipeline):
@@ -177,10 +251,7 @@ class OrchestratorEngine:
         agent_name = self.pipeline[pipeline_idx]
         agent = self.agents.get(agent_name)
         if not agent:
-            logger.error(
-                "代理 %s 未配置", agent_name,
-                extra=_extra("engine"),
-            )
+            logger.error("代理 %s 未配置", agent_name, extra=_extra("engine"))
             task.error = f"代理 {agent_name} 未配置"
             task.transition(TaskState.FAILED)
             await update_task(task)
@@ -188,8 +259,10 @@ class OrchestratorEngine:
                 await self.on_state_change(task)
             return
 
-        # 更新对话ID（每个阶段独立）
+        # 更新对话ID和阶段开始时间
         task.conversation_id = task.generate_conversation_id(agent_name)
+        if not task.stage_started_at:
+            task.stage_started_at = datetime.now(timezone.utc)
 
         # 构建 prompt
         agent_cfg = get_config().agents.get(agent_name)
@@ -203,7 +276,7 @@ class OrchestratorEngine:
         else:
             prompt = prompt_value
 
-        # 创建流式回调（如果配置了 on_stream）
+        # 创建流式回调
         stream_callback = None
         if self.on_stream:
 
@@ -212,28 +285,45 @@ class OrchestratorEngine:
 
             stream_callback = _stream_chunk
 
-        # 执行代理（带指数退避重试）
         logger.info(
             "开始执行 %s (阶段: %s, 对话ID: %s)",
             agent_name, task.state.value, task.conversation_id,
             extra=_extra(agent_name),
         )
 
-        result = await self._run_with_retry(
-            agent, prompt, stream_callback, task, agent_name, cfg, _extra
-        )
+        # 设置中断事件
+        self._interrupt_event = asyncio.Event()
+        self._processing_task_id = task.id
+        self._interrupt_reason = None
+
+        try:
+            result = await self._run_with_retry(
+                agent, prompt, stream_callback, task, agent_name, cfg, _extra
+            )
+        except InterruptException:
+            logger.info(
+                "任务 #%d 被中断: %s", task.id, self._interrupt_reason or "未知",
+                extra=_extra(agent_name),
+            )
+            result = AgentResult(success=False, error=f"用户{'暂停' if self._interrupt_reason == 'pause' else '终止'}")
+        finally:
+            self._interrupt_event = None
+            self._processing_task_id = None
+            self._interrupt_reason = None
 
         if result and result.success:
-            # 存储输出
             setattr(task, prompt_key, result.output)
             await self._save_output(task.id, f"{task.state.value}.md", result.output)
 
-            # 保存到项目目录
+            # 记录阶段耗时
+            record_stage_duration(agent_name, result.duration_seconds)
+
             await self._save_to_project(task, agent_name, result.output)
 
-            # 规划阶段：检查是否需要需求确认
+            # PLANNING：检查是否需要需求确认
             if task.state == TaskState.PLANNING and self._needs_confirmation(result.output):
                 task.transition(TaskState.CONFIRMING)
+                task.stage_started_at = None
                 await update_task(task)
                 if self.on_state_change:
                     await self.on_state_change(task)
@@ -244,9 +334,14 @@ class OrchestratorEngine:
                 )
                 return
 
+            # BUILDING：保存测试流程文档
+            if task.state == TaskState.BUILDING:
+                self._save_test_procedures(task, result.output)
+
             # 转换到下一阶段
             next_state = _NEXT_STATE.get(task.state, TaskState.DONE)
             task.transition(next_state)
+            task.stage_started_at = datetime.now(timezone.utc) if next_state not in _USER_DRIVEN_STATES else None
             await update_task(task)
             if self.on_state_change:
                 await self.on_state_change(task)
@@ -256,9 +351,9 @@ class OrchestratorEngine:
                 extra=_extra(agent_name),
             )
         elif result and not result.success:
-            # 重试耗尽，标记失败
             task.error = f"{agent_name} 失败 (重试 {task.retries} 次): {result.error}"
             task.transition(TaskState.FAILED)
+            task.stage_started_at = None
             await update_task(task)
             if self.on_state_change:
                 await self.on_state_change(task)
@@ -266,6 +361,59 @@ class OrchestratorEngine:
                 "%s 最终失败: %s", agent_name, result.error,
                 extra=_extra(agent_name),
             )
+
+    async def pause_task(self, task_id: int) -> bool:
+        """暂停任务（仅代理执行中的状态可暂停）"""
+        task = await get_task(task_id)
+        if not task or task.state not in (TaskState.PLANNING, TaskState.BUILDING, TaskState.DOCUMENTING):
+            return False
+        task.resume_state = task.state
+        task.transition(TaskState.PAUSED)
+        task.stage_started_at = None
+        await update_task(task)
+        if self._processing and self._processing_task_id == task_id:
+            self._interrupt_reason = "pause"
+            if self._interrupt_event:
+                self._interrupt_event.set()
+        if self.on_state_change:
+            await self.on_state_change(task)
+        logger.info("任务 #%d 已暂停", task_id, extra={"task_id": str(task_id), "agent": "engine"})
+        return True
+
+    async def stop_task(self, task_id: int) -> bool:
+        """终止任务（终态 STOPPED）"""
+        task = await get_task(task_id)
+        if not task or task.state in (TaskState.DONE, TaskState.FAILED, TaskState.STOPPED):
+            return False
+        task.transition(TaskState.STOPPED)
+        task.stage_started_at = None
+        task.error = "用户终止"
+        await update_task(task)
+        if self._processing and self._processing_task_id == task_id:
+            self._interrupt_reason = "stop"
+            if self._interrupt_event:
+                self._interrupt_event.set()
+        if self.on_state_change:
+            await self.on_state_change(task)
+        logger.info("任务 #%d 已终止", task_id, extra={"task_id": str(task_id), "agent": "engine"})
+        return True
+
+    async def resume_task(self, task_id: int) -> bool:
+        """恢复暂停的任务"""
+        task = await get_task(task_id)
+        if not task or task.state != TaskState.PAUSED:
+            return False
+        resume_to = task.resume_state or TaskState.PLANNING
+        task.transition(resume_to)
+        task.resume_state = None
+        task.stage_started_at = datetime.now(timezone.utc)
+        task.error = None
+        await update_task(task)
+        if self.on_state_change:
+            await self.on_state_change(task)
+        logger.info("任务 #%d 已恢复 → %s", task_id, resume_to.value,
+                    extra={"task_id": str(task_id), "agent": "engine"})
+        return True
 
     async def _run_with_retry(
         self,
@@ -282,6 +430,10 @@ class OrchestratorEngine:
         last_result = None
 
         for attempt in range(max_retries + 1):
+            # 检查用户中断
+            if self._interrupt_event and self._interrupt_event.is_set():
+                raise InterruptException(self._interrupt_reason or "中断")
+
             try:
                 result = await agent.run(prompt, on_chunk=stream_callback)
             except Exception as e:
@@ -374,6 +526,20 @@ class OrchestratorEngine:
         # 文档阶段：生成 README
         if agent_name == "writer":
             generate_readme(tid, desc, task.plan or "", output, task.version)
+
+    @staticmethod
+    def _save_test_procedures(task: Task, output: str) -> None:
+        """从构建输出中提取测试流程文档"""
+        from ..projects import save_task_file
+
+        test_section = ""
+        if "[TEST_PROCEDURES]" in output:
+            parts = output.split("[TEST_PROCEDURES]", 1)
+            if len(parts) > 1:
+                test_section = parts[1].strip()
+        if not test_section:
+            test_section = output
+        save_task_file(task.id, task.description, "test_procedures.md", test_section[:5000])
 
     @staticmethod
     async def _save_output(task_id: int, filename: str, content: str) -> None:

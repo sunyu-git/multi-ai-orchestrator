@@ -6,24 +6,27 @@ const STATE_COLORS: Record<TaskState, { dot: string; bg: string; text: string; b
   planning:    { dot: 'bg-blue-400',    bg: 'bg-blue-900/20',     text: 'text-blue-400',    badge: 'bg-blue-900/40 text-blue-300' },
   confirming:  { dot: 'bg-yellow-400',  bg: 'bg-yellow-900/20',   text: 'text-yellow-400',  badge: 'bg-yellow-900/40 text-yellow-300' },
   building:    { dot: 'bg-amber-400',   bg: 'bg-amber-900/20',    text: 'text-amber-400',   badge: 'bg-amber-900/40 text-amber-300' },
-  documenting: { dot: 'bg-purple-400',  bg: 'bg-purple-900/20',   text: 'text-purple-400',  badge: 'bg-purple-900/40 text-purple-300' },
   testing:     { dot: 'bg-cyan-400',    bg: 'bg-cyan-900/20',     text: 'text-cyan-400',    badge: 'bg-cyan-900/40 text-cyan-300' },
+  documenting: { dot: 'bg-purple-400',  bg: 'bg-purple-900/20',   text: 'text-purple-400',  badge: 'bg-purple-900/40 text-purple-300' },
   repairing:   { dot: 'bg-orange-400',  bg: 'bg-orange-900/20',   text: 'text-orange-400',  badge: 'bg-orange-900/40 text-orange-300' },
+  paused:      { dot: 'bg-yellow-400',  bg: 'bg-yellow-900/30',   text: 'text-yellow-400',  badge: 'bg-yellow-900/40 text-yellow-300' },
   done:        { dot: 'bg-emerald-400', bg: 'bg-emerald-900/20',  text: 'text-emerald-400', badge: 'bg-emerald-900/40 text-emerald-300' },
   failed:      { dot: 'bg-red-400',     bg: 'bg-red-900/20',      text: 'text-red-400',     badge: 'bg-red-900/40 text-red-300' },
+  stopped:     { dot: 'bg-red-400/60',  bg: 'bg-red-900/15',      text: 'text-red-400/60',  badge: 'bg-red-900/25 text-red-400/60' },
 }
 
 const STATE_LABELS: Record<TaskState, string> = {
   queued: '排队中', planning: '规划中', confirming: '待确认',
-  building: '构建中', documenting: '文档中', testing: '待测试',
-  repairing: '修复中', done: '已完成', failed: '失败',
+  building: '构建中', testing: '待测试', documenting: '文档中',
+  repairing: '修复中', paused: '已暂停', done: '已完成', failed: '失败', stopped: '已终止',
 }
 
-// 流水线阶段（用于迷你进度条）
-const PIPELINE: TaskState[] = ['queued', 'planning', 'building', 'documenting', 'testing', 'done']
+// 流水线阶段：排队 → 规划 → 构建 → 测试 → 文档 → 完成
+const PIPELINE: TaskState[] = ['queued', 'planning', 'building', 'testing', 'documenting', 'done']
+const PIPELINE_ICONS = ['⏳', '🧠', '🔨', '🧪', '📝', '✅']
 const STATE_TO_IDX: Record<string, number> = {
   queued: 0, planning: 1, confirming: 1, building: 2,
-  documenting: 3, testing: 4, repairing: 4, done: 5, failed: -1,
+  testing: 3, documenting: 4, repairing: 2, done: 5, failed: -1, paused: -1, stopped: -1,
 }
 
 // 是否需要显示子状态 badge（进行中列包含多个子状态）
@@ -35,6 +38,14 @@ function formatTime(iso: string) {
   return `${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
+function formatEta(seconds: number): string {
+  if (seconds <= 0) return '未知'
+  const m = Math.floor(seconds / 60)
+  const s = seconds % 60
+  if (m > 0) return `~${m}分${s}秒`
+  return `~${s}秒`
+}
+
 interface TaskCardProps {
   task: Task
   stream?: string
@@ -44,10 +55,12 @@ interface TaskCardProps {
   onConfirmReply?: (taskId: number, reply: string) => Promise<void>
   onConfirmSkip?: (taskId: number) => Promise<void>
   onResume?: (taskId: number) => Promise<void>
+  onPause?: (taskId: number) => Promise<void>
+  onStop?: (taskId: number) => Promise<void>
   onDelete?: (taskId: number) => Promise<void>
 }
 
-export function TaskCard({ task, stream, onTestPass, onTestFail, onRetry, onConfirmReply, onConfirmSkip, onResume: _onResume, onDelete }: TaskCardProps) {
+export function TaskCard({ task, stream, onTestPass, onTestFail, onRetry, onConfirmReply, onConfirmSkip, onResume, onPause, onStop, onDelete }: TaskCardProps) {
   const [showDetail, setShowDetail] = useState(false)
   const [testNotes, setTestNotes] = useState('')
   const [confirmReply, setConfirmReply] = useState('')
@@ -137,8 +150,45 @@ export function TaskCard({ task, stream, onTestPass, onTestFail, onRetry, onConf
 
         {/* 底部：时间 + 快捷操作 */}
         <div className="flex items-center justify-between">
-          <span className="text-[10px] text-slate-600">{formatTime(task.created_at)}</span>
+          <div className="flex items-center gap-2">
+            <span className="text-[10px] text-slate-600">{formatTime(task.created_at)}</span>
+            {task.eta_seconds != null && task.eta_seconds > 0 && (
+              <span className="text-[10px] text-slate-500 font-mono animate-pulse" title="预估剩余时间">⏱ {formatEta(task.eta_seconds)}</span>
+            )}
+          </div>
           <div className="flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+            {/* 排队中：可停止 */}
+            {task.state === 'queued' && onStop && (
+              <button onClick={(e) => { e.stopPropagation(); onStop(task.id) }}
+                className="text-[10px] px-1.5 py-0.5 rounded bg-red-600/50 text-red-300 hover:bg-red-500/70">停止</button>
+            )}
+            {/* 活跃状态：可暂停/停止 */}
+            {['planning', 'building', 'documenting'].includes(task.state) && (
+              <>
+                {onPause && (
+                  <button onClick={(e) => { e.stopPropagation(); onPause(task.id) }}
+                    className="text-[10px] px-1.5 py-0.5 rounded bg-yellow-600/50 text-yellow-300 hover:bg-yellow-500/70">暂停</button>
+                )}
+                {onStop && (
+                  <button onClick={(e) => { e.stopPropagation(); onStop(task.id) }}
+                    className="text-[10px] px-1.5 py-0.5 rounded bg-red-600/50 text-red-300 hover:bg-red-500/70">停止</button>
+                )}
+              </>
+            )}
+            {/* 暂停状态：恢复/停止 */}
+            {task.state === 'paused' && (
+              <>
+                {onResume && (
+                  <button onClick={(e) => { e.stopPropagation(); onResume(task.id) }}
+                    className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-600/50 text-emerald-300 hover:bg-emerald-500/70">恢复</button>
+                )}
+                {onStop && (
+                  <button onClick={(e) => { e.stopPropagation(); onStop(task.id) }}
+                    className="text-[10px] px-1.5 py-0.5 rounded bg-red-600/50 text-red-300 hover:bg-red-500/70">停止</button>
+                )}
+              </>
+            )}
+            {/* 待确认 */}
             {task.state === 'confirming' && (
               <>
                 <button onClick={(e) => { e.stopPropagation(); setShowDetail(true) }}
@@ -149,6 +199,7 @@ export function TaskCard({ task, stream, onTestPass, onTestFail, onRetry, onConf
                 )}
               </>
             )}
+            {/* 待测试 */}
             {task.state === 'testing' && (
               <>
                 <button onClick={(e) => { e.stopPropagation(); onTestPass(task.id, '') }}
@@ -157,6 +208,7 @@ export function TaskCard({ task, stream, onTestPass, onTestFail, onRetry, onConf
                   className="text-[10px] px-1.5 py-0.5 rounded bg-red-600/70 text-white hover:bg-red-500">失败</button>
               </>
             )}
+            {/* 修复/失败 */}
             {(task.state === 'repairing' || task.state === 'failed') && (
               <>
                 <button onClick={(e) => { e.stopPropagation(); onRetry(task.id) }}
@@ -167,7 +219,8 @@ export function TaskCard({ task, stream, onTestPass, onTestFail, onRetry, onConf
                 )}
               </>
             )}
-            {task.state === 'done' && onDelete && (
+            {/* 已完成/已终止 */}
+            {(task.state === 'done' || task.state === 'stopped') && onDelete && (
               <button onClick={(e) => { e.stopPropagation(); onDelete(task.id) }}
                 className="text-[10px] px-1.5 py-0.5 rounded bg-slate-600/70 text-slate-300 hover:bg-slate-500">删除</button>
             )}
@@ -219,7 +272,7 @@ export function TaskCard({ task, stream, onTestPass, onTestFail, onRetry, onConf
                       isFailed ? 'border-red-500 bg-red-900/30 text-red-400' :
                       'border-slate-600 bg-slate-800/50 text-slate-500'
                     }`}>
-                      {isCompleted ? '✓' : i === 0 ? '⏳' : i === 1 ? '🧠' : i === 2 ? '🔨' : i === 3 ? '📝' : i === 4 ? '🧪' : '✅'}
+                      {isCompleted ? '✓' : PIPELINE_ICONS[i]}
                     </div>
                     {i < PIPELINE.length - 1 && (
                       <div className={`h-0.5 flex-1 mx-0.5 rounded ${isCompleted ? 'bg-emerald-500' : 'bg-slate-700'}`} />

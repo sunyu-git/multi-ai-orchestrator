@@ -16,6 +16,7 @@ from .config import get_config, get_config_path, load_config, reload_config, sav
 from .database import close_db, get_task, update_task, get_session, init_db, list_tasks, list_deleted_tasks, check_duplicate, TaskRow
 from .models.task import Task, TaskState
 from .orchestrator import OrchestratorEngine
+from .orchestrator.engine import compute_eta
 from .websocket import ConnectionManager
 
 
@@ -71,10 +72,15 @@ engine: OrchestratorEngine | None = None
 
 async def _on_state_change(task: Task) -> None:
     """状态变更时广播到 WebSocket 客户端"""
+    task_data = task.model_dump(mode="json")
+    task_data["eta_seconds"] = compute_eta(task)
     await ws_manager.broadcast({
         "type": "state_change",
-        "task": task.model_dump(mode="json"),
+        "task": task_data,
     })
+    # DOCUMENTING→DONE 时自动 git commit
+    if task.state == TaskState.DONE:
+        await _auto_git_commit(task)
 
 
 @asynccontextmanager
@@ -160,19 +166,17 @@ async def test_task_endpoint(task_id: int, req: TestResultRequest) -> dict[str, 
         return {"error": f"任务当前状态为 {task.state.value}，无法处理测试结果"}
 
     if req.passed:
-        # 测试通过 → DONE，保留当前版本号（已在重试/修复时递增）
-        task.transition(TaskState.DONE)
+        # 测试通过 → DOCUMENTING（文档撰写在测试之后）
+        task.transition(TaskState.DOCUMENTING)
         task.test_notes = req.notes or "测试通过"
+        task.stage_started_at = datetime.now(timezone.utc)
         await update_task(task)
         logger.info(
-            "任务 #%d 测试通过，版本 %s 已封版",
-            task_id, task.version,
+            "任务 #%d 测试通过，进入文档撰写阶段",
+            task_id,
             extra={"task_id": str(task_id), "agent": "engine"},
         )
-        # 广播状态变更
         await _on_state_change(task)
-        # 自动 git commit
-        await _auto_git_commit(task)
     else:
         # 测试失败 → REPAIRING
         task.transition(TaskState.REPAIRING)
@@ -216,16 +220,15 @@ async def retry_task_endpoint(task_id: int) -> dict[str, Any]:
     return {"task": task.model_dump(mode="json")}
 
 
-@app.post("/tasks/{task_id}/pause")
-async def pause_task_endpoint(task_id: int) -> dict[str, Any]:
-    """暂停当前任务，将指定任务置顶优先执行"""
+@app.post("/tasks/{task_id}/prioritize")
+async def prioritize_task_endpoint(task_id: int) -> dict[str, Any]:
+    """将指定任务置顶优先执行"""
     task = await get_task(task_id)
     if not task:
         return {"error": "任务不存在"}
     if task.state == TaskState.FAILED:
         return {"error": "已失败的任务无法置顶，请使用重试"}
 
-    # 标记为优先
     task.is_priority = True
     await update_task(task)
     logger.info(
@@ -235,6 +238,31 @@ async def pause_task_endpoint(task_id: int) -> dict[str, Any]:
     )
     await _on_state_change(task)
     return {"task": task.model_dump(mode="json")}
+
+@app.post("/tasks/{task_id}/pause")
+async def pause_task_endpoint(task_id: int) -> dict[str, Any]:
+    """暂停正在执行的任务"""
+    if engine is None:
+        return {"error": "编排器未就绪"}
+    success = await engine.pause_task(task_id)
+    if not success:
+        task = await get_task(task_id)
+        if task:
+            return {"error": f"任务当前状态为 {task.state.value}，无法暂停（仅规划/构建/文档阶段可暂停）"}
+        return {"error": "任务不存在"}
+    task = await get_task(task_id)
+    return {"task": task.model_dump(mode="json") if task else {}}
+
+@app.post("/tasks/{task_id}/stop")
+async def stop_task_endpoint(task_id: int) -> dict[str, Any]:
+    """终止任务（终态）"""
+    if engine is None:
+        return {"error": "编排器未就绪"}
+    success = await engine.stop_task(task_id)
+    if not success:
+        return {"error": "任务当前状态无法终止（可能已是终态）"}
+    task = await get_task(task_id)
+    return {"task": task.model_dump(mode="json") if task else {}}
 
 
 @app.post("/tasks/{task_id}/quick-execute")
@@ -319,18 +347,28 @@ async def confirm_skip_endpoint(task_id: int) -> dict[str, Any]:
 
 @app.post("/tasks/{task_id}/resume")
 async def resume_task_endpoint(task_id: int) -> dict[str, Any]:
-    """续跑失败任务：从失败点继续，不重置已有输出"""
+    """恢复任务：暂停任务恢复到原状态 / 失败任务续跑"""
     task = await get_task(task_id)
     if not task:
         return {"error": "任务不存在"}
-    if task.state != TaskState.FAILED:
-        return {"error": f"任务当前状态为 {task.state.value}，仅失败任务可续跑"}
 
-    # 续跑：回到 QUEUED，保留已有输出和版本，清空错误
+    # 暂停任务恢复
+    if task.state == TaskState.PAUSED:
+        if engine is None:
+            return {"error": "编排器未就绪"}
+        success = await engine.resume_task(task_id)
+        if not success:
+            return {"error": "恢复失败"}
+        task = await get_task(task_id)
+        return {"task": task.model_dump(mode="json") if task else {}}
+
+    # 失败任务续跑
+    if task.state != TaskState.FAILED:
+        return {"error": f"任务当前状态为 {task.state.value}，仅暂停/失败任务可恢复"}
+
     task.state = TaskState.QUEUED
     task.error = None
     task.retries = 0
-    # 不清空 plan/output，让引擎从失败点继续
     await update_task(task)
     logger.info(
         "任务 #%d 触发续跑，从失败点继续",
@@ -404,6 +442,15 @@ async def list_trash_endpoint() -> list[dict[str, Any]]:
     tasks = await list_deleted_tasks()
     return [t.model_dump(mode="json") for t in tasks]
 
+
+@app.get("/tasks/{task_id}/eta")
+async def task_eta_endpoint(task_id: int) -> dict[str, Any]:
+    """获取任务预估剩余时间"""
+    task = await get_task(task_id)
+    if not task:
+        return {"error": "任务不存在"}
+    eta = compute_eta(task)
+    return {"task_id": task_id, "eta_seconds": eta}
 
 @app.get("/tasks/{task_id}/files")
 async def list_task_files_endpoint(task_id: int) -> dict[str, Any]:
