@@ -1,49 +1,21 @@
 import type { Task, TaskState } from '../types'
 import { TaskCard } from './TaskCard'
 
-interface Column {
-  key: TaskState
+// 5 列分组
+interface ColumnGroup {
+  key: string
   title: string
   dot: string
+  states: TaskState[]
 }
 
-const COLUMNS: Column[] = [
-  { key: 'queued',      title: '排队',   dot: 'bg-slate-400' },
-  { key: 'planning',    title: '规划',   dot: 'bg-blue-400' },
-  { key: 'confirming',  title: '待确认', dot: 'bg-yellow-400' },
-  { key: 'building',    title: '构建',   dot: 'bg-amber-400' },
-  { key: 'documenting', title: '文档',   dot: 'bg-purple-400' },
-  { key: 'testing',     title: '测试',   dot: 'bg-cyan-400' },
-  { key: 'repairing',   title: '修复',   dot: 'bg-orange-400' },
-  { key: 'done',        title: '完成',   dot: 'bg-emerald-400' },
-  { key: 'failed',      title: '失败',   dot: 'bg-red-400' },
+const COLUMNS: ColumnGroup[] = [
+  { key: 'queued',  title: '排队',   dot: 'bg-slate-400',   states: ['queued'] },
+  { key: 'active',  title: '进行中', dot: 'bg-blue-400',    states: ['planning', 'confirming', 'building', 'documenting'] },
+  { key: 'testing', title: '测试',   dot: 'bg-cyan-400',    states: ['testing'] },
+  { key: 'repair',  title: '修复',   dot: 'bg-orange-400',  states: ['repairing'] },
+  { key: 'done',    title: '完成',   dot: 'bg-emerald-400', states: ['done', 'failed'] },
 ]
-
-function StatsBar({ tasks }: { tasks: Task[] }) {
-  const active = tasks.filter(t => ['planning', 'building', 'documenting'].includes(t.state)).length
-  const waiting = tasks.filter(t => ['queued', 'confirming', 'testing'].includes(t.state)).length
-  const done = tasks.filter(t => t.state === 'done').length
-  const failed = tasks.filter(t => t.state === 'failed').length
-
-  const items = [
-    { label: '总计', value: tasks.length, color: 'text-slate-300' },
-    { label: '执行中', value: active, color: 'text-blue-400' },
-    { label: '等待中', value: waiting, color: 'text-yellow-400' },
-    { label: '完成', value: done, color: 'text-emerald-400' },
-    { label: '失败', value: failed, color: 'text-red-400' },
-  ]
-
-  return (
-    <div className="flex items-center gap-5 mb-3">
-      {items.map(s => (
-        <div key={s.label} className="flex items-center gap-1.5">
-          <span className={`text-base font-bold font-mono ${s.color}`}>{s.value}</span>
-          <span className="text-[11px] text-slate-500">{s.label}</span>
-        </div>
-      ))}
-    </div>
-  )
-}
 
 export function KanbanBoard({
   tasks, streams, onTestPass, onTestFail, onRetry,
@@ -61,58 +33,44 @@ export function KanbanBoard({
 }) {
   const grouped = COLUMNS.map(col => ({
     ...col,
-    tasks: tasks.filter(t => t.state === col.key),
+    tasks: tasks.filter(t => col.states.includes(t.state)),
   }))
 
-  if (tasks.length === 0) {
-    return (
-      <div className="text-center py-20">
-        <p className="text-slate-500 text-sm">暂无任务</p>
-        <p className="text-slate-600 text-xs mt-1">在下方输入任务描述开始</p>
-      </div>
-    )
-  }
-
   return (
-    <div>
-      <StatsBar tasks={tasks} />
-      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-7 xl:grid-cols-9 gap-2">
-        {grouped.map(col => (
-          <div key={col.key} className="min-w-0">
-            {/* 列头 */}
-            <div className="flex items-center gap-1.5 mb-2 px-0.5">
-              <span className={`w-1.5 h-1.5 rounded-full ${col.dot}`} />
-              <span className="text-[11px] font-medium text-slate-400 truncate">{col.title}</span>
-              {col.tasks.length > 0 && (
-                <span className="text-[10px] text-slate-600 ml-auto">{col.tasks.length}</span>
-              )}
-            </div>
-            {/* 卡片列表 */}
-            <div className="space-y-1.5">
-              {col.tasks.length === 0 ? (
-                <div className="h-8 rounded bg-slate-800/30 flex items-center justify-center">
-                  <span className="text-[10px] text-slate-700">-</span>
-                </div>
-              ) : (
-                col.tasks.map(task => (
-                  <TaskCard
-                    key={task.id}
-                    task={task}
-                    stream={streams[task.id]}
-                    onTestPass={onTestPass}
-                    onTestFail={onTestFail}
-                    onRetry={onRetry}
-                    onConfirmReply={onConfirmReply}
-                    onConfirmSkip={onConfirmSkip}
-                    onResume={onResume}
-                    onDelete={onDelete}
-                  />
-                ))
-              )}
-            </div>
+    <div className="flex-1 min-h-0 grid grid-cols-5 gap-3">
+      {grouped.map(col => (
+        <div key={col.key} className="flex flex-col min-h-0">
+          {/* 列头 */}
+          <div className="flex items-center gap-2 px-1 mb-2 shrink-0">
+            <span className={`w-2 h-2 rounded-full ${col.dot}`} />
+            <span className="text-xs font-medium text-slate-400">{col.title}</span>
+            <span className="text-[11px] text-slate-600 font-mono">{col.tasks.length}</span>
           </div>
-        ))}
-      </div>
+          {/* 卡片列表 — 内部滚动 */}
+          <div className="flex-1 min-h-0 overflow-y-auto space-y-2 pr-1">
+            {col.tasks.length === 0 ? (
+              <div className="h-10 rounded-lg border border-dashed border-slate-700/50 flex items-center justify-center">
+                <span className="text-[10px] text-slate-700">空</span>
+              </div>
+            ) : (
+              col.tasks.map(task => (
+                <TaskCard
+                  key={task.id}
+                  task={task}
+                  stream={streams[task.id]}
+                  onTestPass={onTestPass}
+                  onTestFail={onTestFail}
+                  onRetry={onRetry}
+                  onConfirmReply={onConfirmReply}
+                  onConfirmSkip={onConfirmSkip}
+                  onResume={onResume}
+                  onDelete={onDelete}
+                />
+              ))
+            )}
+          </div>
+        </div>
+      ))}
     </div>
   )
 }

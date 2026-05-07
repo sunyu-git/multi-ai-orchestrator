@@ -364,3 +364,100 @@ Phase 1仅本地开发。不需要部署流水线。
 - 你说了"先做两个，Gemini后补"——当我告诉你Gemini没装时，你没有硬撑。你立刻缩小范围。那是纪律。大多数初学者都想煮沸海洋。
 - 你选了更难的路（Python + FastAPI + React）而不是更简单的（Node.js原型）——你在优化学习，而不只是交付。当目标是教育时，这是正确的权衡。
 - 你让我用中文做选项——你知道自己需要什么才能做出好的决定，而且你不害羞去要求它。
+
+---
+
+## 实现现状（2026-05-07）
+
+> 本节记录实际实现与原始设计的差异。原始设计文档保持不变以保留决策历史。
+
+### 状态机演进
+
+原始设计只有 5 个状态，实际实现扩展为 9 个：
+
+```
+原始设计：QUEUED → PLANNING → BUILDING → DONE / FAILED
+
+实际实现：QUEUED → PLANNING → CONFIRMING → BUILDING → DOCUMENTING → TESTING → DONE
+                                                                         ↓
+                                                                      REPAIRING
+```
+
+新增状态：
+- **CONFIRMING**：规划代理输出含 `[NEED_CONFIRM]` 标记或疑问句时触发，等待用户补充需求
+- **DOCUMENTING**：独立的文档生成阶段（原设计中 Codex 完成后直接 DONE）
+- **TESTING**：等待用户验证产出
+- **REPAIRING**：测试未通过，等待用户决定重试方式
+
+### 任务模型演进
+
+原始设计的 Task 模型只有基本字段，实际实现新增：
+
+| 新增字段 | 用途 |
+|----------|------|
+| `version` | 版本号（v0.1 起步，重试/修复时自动递增） |
+| `conversation_id` | 对话上下文 ID（格式：`task_{id}_{agent}`） |
+| `test_notes` | 测试备注 |
+| `is_priority` | 优先级标记（置顶任务优先执行） |
+| `is_deleted` | 逻辑删除标记（回收站） |
+
+### 代理架构演进
+
+原始设计中 Codex 使用 subprocess 调用 `codex exec`，因 Cloudflare 403 问题回退到 OpenAI SDK。
+
+实际实现的代理架构：
+
+```
+BaseAgent (ABC)
+    ├── ClaudeAdapter      # subprocess: claude --print
+    └── APIAdapter          # 通用 API 适配器
+         ├── CodexAdapter       # 委托 APIAdapter
+         └── TechWriterAdapter  # 委托 APIAdapter
+```
+
+`APIAdapter` 支持两种 API 格式：
+- **OpenAI 兼容格式**：AsyncOpenAI 客户端
+- **Anthropic 原生格式**：AsyncAnthropic 客户端
+
+格式选择由供应商注册表的 `api_format` 字段决定。
+
+### 供应商支持
+
+原始设计只支持 OpenAI，实际实现支持 10 个供应商：
+
+OpenAI、DeepSeek、通义千问、智谱 GLM、月之暗面 Kimi、MiniMax、零一万物、OpenRouter、Anthropic、Google Gemini
+
+每个代理可独立配置不同供应商，前端设置页面支持供应商选择和模型列表获取。
+
+### 新增功能
+
+以下功能在原始设计中未提及，实际实现中新增：
+
+1. **需求确认机制**：规划代理可在输出中包含 `[NEED_CONFIRM]` 标记，触发用户确认流程
+2. **回收站**：软删除 → 恢复 → 永久删除的完整回收站机制
+3. **优先级置顶**：标记任务优先执行
+4. **续跑**：从失败点继续，保留已有输出（区别于重试的完全重置）
+5. **快速执行**：跳过队列等待直接执行
+6. **重复检测**：提交任务时自动检查相似任务
+7. **项目文件管理**：自动提取代码块、生成 README、归档上下文
+8. **Git 集成**：任务完成时自动 commit，手动 commit/push 接口
+9. **代理状态探测**：前端显示各代理的连接状态
+10. **多供应商支持**：10 个预定义供应商，自动填充 Base URL
+
+### 成功标准对照
+
+| 原始标准 | 状态 | 说明 |
+|----------|------|------|
+| 任务通过仪表盘进入系统 | ✅ | TaskForm + POST /tasks |
+| Claude Code 规划任务 | ✅ | ClaudeAdapter + subprocess |
+| Codex 实现计划 | ✅ | CodexAdapter + APIAdapter |
+| 任务卡片实时在列之间移动 | ✅ | WebSocket + KanbanBoard |
+| 代理失败时重试 | ✅ | 指数退避重试 + 状态机 |
+| config.yaml 配置 | ✅ | 前端可视化 + API |
+
+### 后续方向
+
+- 对抗协作循环（代理互相推回）
+- 任务类型和路由规则
+- Langfuse 集成（逐代理追踪）
+- Docker Compose 部署

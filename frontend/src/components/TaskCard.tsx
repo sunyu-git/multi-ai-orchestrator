@@ -1,16 +1,16 @@
 import { useState } from 'react'
 import type { Task, TaskState } from '../types'
 
-const STATE_COLORS: Record<TaskState, { dot: string; bg: string; text: string }> = {
-  queued:      { dot: 'bg-slate-400',   bg: 'bg-slate-800/60',    text: 'text-slate-400' },
-  planning:    { dot: 'bg-blue-400',    bg: 'bg-blue-900/20',     text: 'text-blue-400' },
-  confirming:  { dot: 'bg-yellow-400',  bg: 'bg-yellow-900/20',   text: 'text-yellow-400' },
-  building:    { dot: 'bg-amber-400',   bg: 'bg-amber-900/20',    text: 'text-amber-400' },
-  documenting: { dot: 'bg-purple-400',  bg: 'bg-purple-900/20',   text: 'text-purple-400' },
-  testing:     { dot: 'bg-cyan-400',    bg: 'bg-cyan-900/20',     text: 'text-cyan-400' },
-  repairing:   { dot: 'bg-orange-400',  bg: 'bg-orange-900/20',   text: 'text-orange-400' },
-  done:        { dot: 'bg-emerald-400', bg: 'bg-emerald-900/20',  text: 'text-emerald-400' },
-  failed:      { dot: 'bg-red-400',     bg: 'bg-red-900/20',      text: 'text-red-400' },
+const STATE_COLORS: Record<TaskState, { dot: string; bg: string; text: string; badge: string }> = {
+  queued:      { dot: 'bg-slate-400',   bg: 'bg-slate-800/60',    text: 'text-slate-400',   badge: 'bg-slate-700 text-slate-400' },
+  planning:    { dot: 'bg-blue-400',    bg: 'bg-blue-900/20',     text: 'text-blue-400',    badge: 'bg-blue-900/40 text-blue-300' },
+  confirming:  { dot: 'bg-yellow-400',  bg: 'bg-yellow-900/20',   text: 'text-yellow-400',  badge: 'bg-yellow-900/40 text-yellow-300' },
+  building:    { dot: 'bg-amber-400',   bg: 'bg-amber-900/20',    text: 'text-amber-400',   badge: 'bg-amber-900/40 text-amber-300' },
+  documenting: { dot: 'bg-purple-400',  bg: 'bg-purple-900/20',   text: 'text-purple-400',  badge: 'bg-purple-900/40 text-purple-300' },
+  testing:     { dot: 'bg-cyan-400',    bg: 'bg-cyan-900/20',     text: 'text-cyan-400',    badge: 'bg-cyan-900/40 text-cyan-300' },
+  repairing:   { dot: 'bg-orange-400',  bg: 'bg-orange-900/20',   text: 'text-orange-400',  badge: 'bg-orange-900/40 text-orange-300' },
+  done:        { dot: 'bg-emerald-400', bg: 'bg-emerald-900/20',  text: 'text-emerald-400', badge: 'bg-emerald-900/40 text-emerald-300' },
+  failed:      { dot: 'bg-red-400',     bg: 'bg-red-900/20',      text: 'text-red-400',     badge: 'bg-red-900/40 text-red-300' },
 }
 
 const STATE_LABELS: Record<TaskState, string> = {
@@ -25,6 +25,9 @@ const STATE_TO_IDX: Record<string, number> = {
   queued: 0, planning: 1, confirming: 1, building: 2,
   documenting: 3, testing: 4, repairing: 4, done: 5, failed: -1,
 }
+
+// 是否需要显示子状态 badge（进行中列包含多个子状态）
+const SHOW_BADGE_STATES: TaskState[] = ['planning', 'confirming', 'building', 'documenting']
 
 function formatTime(iso: string) {
   const d = new Date(iso)
@@ -44,7 +47,7 @@ interface TaskCardProps {
   onDelete?: (taskId: number) => Promise<void>
 }
 
-export function TaskCard({ task, stream, onTestPass, onTestFail, onRetry, onConfirmReply, onConfirmSkip, onResume, onDelete }: TaskCardProps) {
+export function TaskCard({ task, stream, onTestPass, onTestFail, onRetry, onConfirmReply, onConfirmSkip, onResume: _onResume, onDelete }: TaskCardProps) {
   const [showDetail, setShowDetail] = useState(false)
   const [testNotes, setTestNotes] = useState('')
   const [confirmReply, setConfirmReply] = useState('')
@@ -55,6 +58,7 @@ export function TaskCard({ task, stream, onTestPass, onTestFail, onRetry, onConf
   const currentIdx = STATE_TO_IDX[task.state] ?? 0
   const isFailed = task.state === 'failed'
   const isStreaming = ['planning', 'building', 'documenting'].includes(task.state)
+  const showBadge = SHOW_BADGE_STATES.includes(task.state)
 
   const loadFiles = async () => {
     try {
@@ -71,17 +75,21 @@ export function TaskCard({ task, stream, onTestPass, onTestFail, onRetry, onConf
                      hover:border-slate-500/80 transition-colors group`}
         onClick={() => { setShowDetail(true); loadFiles() }}
       >
-        {/* 头部：ID + 版本 + 状态 */}
+        {/* 头部：ID + 子状态 badge */}
         <div className="flex items-center justify-between mb-1.5">
           <div className="flex items-center gap-1.5">
             <span className={`w-1.5 h-1.5 rounded-full ${colors.dot} ${isStreaming ? 'animate-pulse' : ''}`} />
             <span className="text-[11px] font-mono text-slate-500">#{task.id}</span>
             <span className="text-[10px] font-mono text-slate-600">{task.version}</span>
+          </div>
+          <div className="flex items-center gap-1">
             {task.is_priority && (
               <span className="text-[10px] px-1 py-0.5 rounded bg-amber-600/20 text-amber-500">P</span>
             )}
+            {showBadge && (
+              <span className={`text-[10px] px-1.5 py-0.5 rounded ${colors.badge}`}>{label}</span>
+            )}
           </div>
-          <span className={`text-[10px] ${colors.text}`}>{label}</span>
         </div>
 
         {/* 描述 */}

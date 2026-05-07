@@ -16,13 +16,24 @@ pip install -r requirements.txt
 cd frontend && npm install && cd ..
 ```
 
-### 2. 验证 Claude CLI
+### 2. 配置
+
+复制配置模板并填入 API Key：
+
+```bash
+cp config.yaml.example config.yaml
+# 编辑 config.yaml，填入各代理的 api_key
+```
+
+或启动后在前端「代理配置」页面可视化编辑。
+
+### 3. 验证 Claude CLI
 
 ```bash
 claude --print "hello"
 ```
 
-### 3. 启动服务（需要两个终端）
+### 4. 启动服务（需要两个终端）
 
 **终端 1 — 后端（端口 8000）：**
 
@@ -39,32 +50,44 @@ cd /path/to/multi-ai-orchestrator/frontend
 npm run dev
 ```
 
-### 4. 打开浏览器
+### 5. 打开浏览器
 
 访问 `http://localhost:3000`
 
 ### 日志排查
 
-- **后端日志：** 终端 stdout，或 `tail -f data/logs/orchestrator-YYYYMMDD.log`
+- **后端日志：** 终端 stdout，或 `tail -f data/logs/YYYYMMDD/system_*.log`
 - **前端日志：** 浏览器 F12 → Console，前缀 `[WS]` `[API]` `[App]` `[Settings]`
 - **详细日志：** 编辑 `config.yaml` 中 `logging.level: DEBUG`
 
 ## 三代理流水线
 
 ```
-QUEUED → PLANNING → BUILDING → DOCUMENTING → DONE
-  │        │           │            │
-  │      Claude      Codex       Writer
-  │     (规划)       (编码)       (文档)
-  │        ↓           ↓            ↓
-  └────────┴───────────┴────────────┴──→ FAILED
+QUEUED → PLANNING → CONFIRMING → BUILDING → DOCUMENTING → TESTING → DONE
+  │        │           │            │            │           │
+  │      Claude      用户确认      Codex       Writer      用户验证
+  │     (规划)       (补充需求)    (编码)       (文档)      (通过/失败)
+  │        ↓           ↓            ↓            ↓           ↓
+  └────────┴───────────┴────────────┴────────────┴───────────┴──→ FAILED
+                                                                     ↑
+                                                          REPAIRING ──┘
+                                                          (修复后重新测试)
 ```
 
-| 代理 | 默认供应商 | 用途 |
-|------|-----------|------|
-| Claude Code | 本地 CLI（subprocess） | 需求分析、任务规划 |
-| Codex | OpenAI | 代码实现、功能开发 |
-| 技术写作者 | OpenAI | 文档生成、CHANGELOG、使用手册 |
+| 阶段 | 代理 | 说明 |
+|------|------|------|
+| PLANNING | Claude Code | 需求分析、任务规划，可通过 `[NEED_CONFIRM]` 标记触发需求确认 |
+| CONFIRMING | 用户交互 | 用户回复补充信息或跳过确认 |
+| BUILDING | Codex | 代码实现、功能开发 |
+| DOCUMENTING | 技术写作者 | 生成 API 文档、CHANGELOG、使用手册 |
+| TESTING | 用户交互 | 用户验证产出，点击「通过」→ DONE，「失败」→ REPAIRING |
+| REPAIRING | 编排引擎 | 记录失败原因，用户可重试回到 PLANNING |
+
+### 版本管理
+
+- 每个任务从 `v0.1` 开始
+- 重试/修复时版本号自动递增：`v0.1 → v0.2 → ... → v0.9 → v1.0`
+- 测试通过后版本号封版，记录在项目文件中
 
 ## 多厂商供应商支持
 
@@ -127,7 +150,7 @@ orchestrator:
 |------|------|--------|------|
 | `path` | string | `""` | CLI 路径（仅 Claude 使用） |
 | `timeout` | int | `300` | 超时秒数 |
-| `prompt_template` | string | `""` | 提示词模板 |
+| `prompt_template` | string | `""` | 提示词模板，支持 `{description}`、`{plan}`、`{output}` 变量 |
 | `api_key` | string | `""` | API Key |
 | `model` | string | `""` | 模型名 |
 | `base_url` | string | `""` | API 端点 Base URL |
@@ -136,20 +159,78 @@ orchestrator:
 
 ## API 端点
 
+### 任务管理
+
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET | `/health` | 健康检查 |
-| POST | `/tasks` | 创建任务 |
-| GET | `/tasks` | 列出所有任务 |
-| GET | `/tasks/{id}` | 获取任务详情 |
+| POST | `/tasks` | 创建任务（自动重复检测） |
+| GET | `/tasks` | 列出所有未删除的任务 |
+| GET | `/tasks/{id}` | 获取单个任务详情 |
+| GET | `/tasks/check-duplicate?description=...` | 检查是否有相似任务 |
+
+### 任务操作
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/tasks/{id}/test` | 提交测试结果（`passed: true/false`） |
+| POST | `/tasks/{id}/retry` | 重试失败/修复中的任务（重置到 QUEUED） |
+| POST | `/tasks/{id}/resume` | 续跑失败任务（从失败点继续，保留已有输出） |
+| POST | `/tasks/{id}/pause` | 置顶任务优先执行 |
+| POST | `/tasks/{id}/quick-execute` | 快速执行（跳过队列等待） |
+| POST | `/tasks/{id}/confirm-reply` | 回复需求确认（补充信息后重新规划） |
+| POST | `/tasks/{id}/confirm-skip` | 跳过需求确认（直接进入构建） |
+
+### 回收站
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/tasks/{id}/delete` | 软删除任务（移入回收站） |
+| POST | `/tasks/{id}/restore` | 从回收站恢复任务 |
+| DELETE | `/tasks/{id}/permanent` | 永久删除任务（不可逆） |
+| GET | `/trash` | 列出回收站中的任务 |
+
+### 项目文件
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/tasks/{id}/files` | 列出任务的项目文件 |
+| GET | `/tasks/{id}/files/{filename}` | 读取指定文件内容 |
+
+### 配置管理
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
 | GET | `/config` | 获取当前配置（API key 已遮蔽） |
 | PUT | `/config` | 更新配置并写入 config.yaml |
 | GET | `/config/raw` | 获取 config.yaml 原始内容 |
 | GET | `/config/path` | 获取配置文件绝对路径 |
+
+### 代理与供应商
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/agents/status` | 探测所有代理连接状态 |
 | GET | `/providers` | 列出所有支持的供应商 |
 | GET | `/providers/{id}/models` | 从供应商 API 获取模型列表 |
-| GET | `/agents/status` | 探测所有代理连接状态 |
+
+### Git 操作
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/git/commit` | 手动触发 Git 提交 |
+| POST | `/git/push` | 一键 Git Push |
+
+### 实时通信
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
 | WS | `/ws` | WebSocket 实时状态推送 + 流式推理 |
+
+### 其他
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/health` | 健康检查 |
 
 ## 项目结构
 
@@ -158,49 +239,56 @@ multi-ai-orchestrator/
 ├── src/
 │   ├── main.py                  # FastAPI 入口（API + WebSocket）
 │   ├── config.py                # 配置加载（config.yaml）
-│   ├── database.py              # SQLite 数据层
+│   ├── database.py              # SQLite 数据层（WAL 模式）
+│   ├── projects.py              # 项目文件管理（代码提取、README 生成、上下文归档）
 │   ├── models/
-│   │   ├── task.py              # 任务模型 + 状态机
+│   │   ├── task.py              # 任务模型 + 状态机（9 个状态）
 │   │   └── agent_result.py      # 代理结果模型
 │   ├── agents/
-│   │   ├── base.py              # 代理适配器基类（含流式回调）
-│   │   ├── api_adapter.py       # 通用 API 适配器（OpenAI/Anthropic）
-│   │   ├── claude_adapter.py    # Claude CLI 适配器
-│   │   ├── codex_adapter.py     # Codex 适配器（内部使用 APIAdapter）
-│   │   └── tech_writer_adapter.py # 技术写作者适配器
+│   │   ├── base.py              # 代理适配器基类（含流式回调类型）
+│   │   ├── api_adapter.py       # 通用 API 适配器（OpenAI/Anthropic 双格式）
+│   │   ├── claude_adapter.py    # Claude CLI 适配器（subprocess 管道）
+│   │   ├── codex_adapter.py     # Codex 适配器（委托 APIAdapter）
+│   │   └── tech_writer_adapter.py # 技术写作者适配器（委托 APIAdapter）
 │   ├── providers/
 │   │   ├── models.py            # Provider/Model 数据模型
 │   │   ├── registry.py          # 供应商注册表（10 个供应商）
 │   │   └── fetcher.py           # 模型列表自动获取
 │   ├── orchestrator/
-│   │   └── engine.py            # 编排引擎（动态流水线）
+│   │   └── engine.py            # 编排引擎（串行队列 + 指数退避重试）
 │   └── websocket/
-│       └── manager.py           # WebSocket 管理（含流式推送）
+│       └── manager.py           # WebSocket 管理（广播 + 流式推送）
 ├── frontend/
 │   ├── src/
-│   │   ├── App.tsx              # 主应用（含流式状态管理）
+│   │   ├── App.tsx              # 主应用（状态管理 + API 调用）
 │   │   ├── types.ts             # TypeScript 类型定义
 │   │   ├── hooks/
-│   │   │   └── useWebSocket.ts  # WebSocket 钩子（含 agent_stream）
+│   │   │   └── useWebSocket.ts  # WebSocket 钩子（3 秒自动重连）
 │   │   └── components/
-│   │       ├── KanbanBoard.tsx  # 六列看板
-│   │       ├── TaskCard.tsx     # 任务卡片（含流式推理显示）
-│   │       ├── TaskForm.tsx     # 任务提交表单
+│   │       ├── KanbanBoard.tsx  # 五列看板
+│   │       ├── TaskCard.tsx     # 任务卡片（流式推理 + 详情弹窗）
+│   │       ├── TaskForm.tsx     # 任务提交表单（防抖重复检测）
 │   │       └── SettingsPage.tsx # 设置页（供应商选择 + 三代理配置）
-│   └── vite.config.ts           # Vite 配置（含代理）
-├── docs/design.md               # 设计文档
-├── config.yaml                  # 代理配置
+│   └── vite.config.ts           # Vite 配置（含 API/WS 代理）
+├── docs/
+│   ├── design.md                # 设计文档（问题分析、方案对比）
+│   ├── api.md                   # API 参考文档（REST + WebSocket）
+│   └── architecture.md          # 架构文档（系统架构、数据流）
+├── config.yaml.example          # 配置模板
+├── CHANGELOG.md                 # 变更日志
 ├── requirements.txt
 └── README.md
 ```
 
 ## 技术栈
 
-- **后端：** Python 3.14, FastAPI, SQLAlchemy, aiosqlite, openai, anthropic, httpx
-- **前端：** React 19, TypeScript, TailwindCSS, Vite
+- **后端：** Python 3.14, FastAPI, SQLAlchemy + aiosqlite, Pydantic 2.0, openai, anthropic, httpx
+- **前端：** React 19, TypeScript, TailwindCSS 4, Vite 8
 - **数据库：** SQLite（WAL 模式）
 - **实时通信：** WebSocket（状态变更 + 流式推理推送）
 
-## 设计文档
+## 文档
 
-详见 `docs/design.md`
+- [设计文档](docs/design.md) — 问题分析、方案对比、Phase 1 架构设计
+- [API 参考](docs/api.md) — 完整的 REST API + WebSocket 文档
+- [架构文档](docs/architecture.md) — 系统架构详解

@@ -10,7 +10,6 @@ export function TaskForm({ onSubmit }: Props) {
   const [warning, setWarning] = useState('')
   const debounceRef = useRef<number | undefined>(undefined)
 
-  // 重复检测（防抖）
   const checkDuplicate = useCallback(async (text: string) => {
     if (!text.trim() || text.trim().length < 3) {
       setWarning('')
@@ -33,7 +32,6 @@ export function TaskForm({ onSubmit }: Props) {
     const value = e.target.value
     setDesc(value)
     setWarning('')
-    // 防抖 500ms 检测重复
     clearTimeout(debounceRef.current)
     debounceRef.current = window.setTimeout(() => checkDuplicate(value), 500)
   }
@@ -56,34 +54,30 @@ export function TaskForm({ onSubmit }: Props) {
   }
 
   return (
-    <div className="mb-6">
-      <form onSubmit={handleSubmit} className="flex gap-3">
-        <input
-          type="text"
-          value={desc}
-          onChange={handleChange}
-          onKeyDown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) handleSubmit(e as any) }}
-          placeholder="输入任务描述，例如：实现一个贪吃蛇游戏（Ctrl+Enter 提交）"
-          className="flex-1 px-4 py-2.5 rounded-lg bg-slate-800 border border-slate-600
-                     text-slate-200 placeholder-slate-500 text-sm
-                     focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
-          disabled={submitting}
-        />
-        <button
-          type="submit"
-          disabled={!desc.trim() || submitting}
-          className="px-5 py-2.5 rounded-lg bg-blue-600 text-white text-sm font-medium
-                     hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed
-                     transition-colors"
-        >
-          {submitting ? '提交中...' : '提交任务'}
-        </button>
-      </form>
+    <form onSubmit={handleSubmit} className="flex items-center gap-2">
+      <input
+        type="text"
+        value={desc}
+        onChange={handleChange}
+        onKeyDown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) handleSubmit(e as any) }}
+        placeholder="输入任务描述..."
+        className="flex-1 px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700
+                   text-slate-200 placeholder-slate-500 text-sm
+                   focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+        disabled={submitting}
+      />
+      <button
+        type="submit"
+        disabled={!desc.trim() || submitting}
+        className="px-3 py-1.5 rounded-lg bg-blue-600 text-white text-sm font-medium
+                   hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed
+                   transition-colors shrink-0"
+      >
+        {submitting ? '...' : '提交'}
+      </button>
       {warning && (
-        <p className="text-xs text-amber-400 mt-2 ml-1">
-          {warning}
-        </p>
+        <span className="text-[11px] text-amber-400 truncate max-w-[200px]">{warning}</span>
       )}
-    </div>
+    </form>
   )
 }
