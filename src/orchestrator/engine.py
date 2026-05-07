@@ -10,7 +10,6 @@ from ..config import get_config
 from ..database import (
     create_task,
     get_active_task,
-    get_next_version,
     recover_stale_tasks,
     update_task,
 )
@@ -64,10 +63,12 @@ class OrchestratorEngine:
     async def start(self) -> None:
         """启动编排引擎"""
         cfg = get_config().orchestrator
-        recovered = await recover_stale_tasks()
-        if recovered:
+        recovered_tasks = await recover_stale_tasks()
+        if recovered_tasks:
+            ids = ", ".join(f"#{t.id}" for t in recovered_tasks)
             logger.info(
-                "恢复了 %d 个中断的任务为 FAILED", recovered,
+                "恢复 %d 个中断任务，自动续跑: %s",
+                len(recovered_tasks), ids,
                 extra={"task_id": "-", "agent": "engine"},
             )
 
@@ -115,6 +116,19 @@ class OrchestratorEngine:
                     self._processing = True
                     try:
                         await self._process(task)
+                    except Exception as e:
+                        # 未捕获的异常：将当前任务标记为 FAILED，防止死循环
+                        error_msg = str(e)[:500]
+                        logger.error(
+                            "任务 %d 处理异常，标记为 FAILED: %s",
+                            task.id, error_msg,
+                            extra={"task_id": str(task.id), "agent": "engine"},
+                        )
+                        task.error = f"引擎异常: {error_msg}"
+                        task.transition(TaskState.FAILED)
+                        await update_task(task)
+                        if self.on_state_change:
+                            await self.on_state_change(task)
                     finally:
                         self._processing = False
                 else:
@@ -214,6 +228,22 @@ class OrchestratorEngine:
             setattr(task, prompt_key, result.output)
             await self._save_output(task.id, f"{task.state.value}.md", result.output)
 
+            # 保存到项目目录
+            await self._save_to_project(task, agent_name, result.output)
+
+            # 规划阶段：检查是否需要需求确认
+            if task.state == TaskState.PLANNING and self._needs_confirmation(result.output):
+                task.transition(TaskState.CONFIRMING)
+                await update_task(task)
+                if self.on_state_change:
+                    await self.on_state_change(task)
+                logger.info(
+                    "%s 完成，需求待确认，耗时 %.1fs",
+                    agent_name, result.duration_seconds,
+                    extra=_extra(agent_name),
+                )
+                return
+
             # 转换到下一阶段
             next_state = _NEXT_STATE.get(task.state, TaskState.DONE)
             task.transition(next_state)
@@ -252,7 +282,16 @@ class OrchestratorEngine:
         last_result = None
 
         for attempt in range(max_retries + 1):
-            result = await agent.run(prompt, on_chunk=stream_callback)
+            try:
+                result = await agent.run(prompt, on_chunk=stream_callback)
+            except Exception as e:
+                # agent.run() 本身抛异常，包装为 AgentResult
+                error_msg = str(e)[:500]
+                logger.error(
+                    "%s 调用异常: %s", agent_name, error_msg,
+                    extra=_extra(agent_name),
+                )
+                result = AgentResult(success=False, error=error_msg)
 
             if result.success:
                 return result
@@ -297,6 +336,44 @@ class OrchestratorEngine:
             "未配置",
         ]
         return any(kw.lower() in error.lower() for kw in config_keywords)
+
+    @staticmethod
+    def _needs_confirmation(output: str) -> bool:
+        """判断规划输出是否需要用户确认（含 [NEED_CONFIRM] 标记或常见疑问句式）"""
+        if not output:
+            return False
+        # 显式标记
+        if "[NEED_CONFIRM]" in output:
+            return True
+        # 检测疑问句式（规划代理主动提问）
+        question_markers = ["？", "?", "请问", "需要确认", "需要澄清", "是否需要"]
+        lines = output.strip().split("\n")
+        # 检查最后5行是否有问句
+        tail = "\n".join(lines[-5:])
+        return any(m in tail for m in question_markers)
+
+    @staticmethod
+    async def _save_to_project(task: Task, agent_name: str, output: str) -> None:
+        """保存输出到项目目录"""
+        from ..projects import (
+            generate_readme,
+            save_code_output,
+            save_context_archive,
+        )
+
+        tid = task.id
+        desc = task.description
+
+        # 归档代理上下文
+        save_context_archive(tid, desc, agent_name, output)
+
+        # 构建阶段：提取代码文件
+        if agent_name == "codex":
+            save_code_output(tid, desc, output)
+
+        # 文档阶段：生成 README
+        if agent_name == "writer":
+            generate_readme(tid, desc, task.plan or "", output, task.version)
 
     @staticmethod
     async def _save_output(task_id: int, filename: str, content: str) -> None:

@@ -13,7 +13,7 @@ from pydantic import BaseModel
 
 from .agents import ClaudeAdapter, CodexAdapter, TechWriterAdapter
 from .config import get_config, get_config_path, load_config, reload_config, save_config
-from .database import close_db, get_task, get_next_version, init_db, list_tasks, check_duplicate
+from .database import close_db, get_task, update_task, get_session, init_db, list_tasks, list_deleted_tasks, check_duplicate, TaskRow
 from .models.task import Task, TaskState
 from .orchestrator import OrchestratorEngine
 from .websocket import ConnectionManager
@@ -31,11 +31,12 @@ class _SafeFormatter(logging.Formatter):
 
 
 def _setup_logging(level: str = "INFO") -> None:
-    """配置日志：同时输出到 stdout 和 ./data/logs/ 文件"""
-    log_dir = Path("./data/logs")
+    """配置日志：按日期拆分，输出到 stdout 和 data/logs/{日期}/system_{时间}.log"""
+    now = datetime.now()
+    log_dir = Path(f"./data/logs/{now:%Y%m%d}")
     log_dir.mkdir(parents=True, exist_ok=True)
 
-    log_file = log_dir / f"orchestrator-{datetime.now():%Y%m%d}.log"
+    log_file = log_dir / f"system_{now:%H%M%S}.log"
     fmt = "%(asctime)s [%(name)s] %(levelname)s task=%(task_id)s agent=%(agent)s %(message)s"
     formatter = _SafeFormatter(fmt)
 
@@ -53,6 +54,10 @@ def _setup_logging(level: str = "INFO") -> None:
     file_handler = logging.FileHandler(log_file, encoding="utf-8")
     file_handler.setFormatter(formatter)
     root.addHandler(file_handler)
+
+    # 抑制噪音日志（降级为 WARNING）
+    for noisy in ("httpx", "openai", "openai._base_client", "websocket"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
 
     logger.info("日志文件: %s", log_file)
 
@@ -116,6 +121,11 @@ class TestResultRequest(BaseModel):
     notes: str = ""
 
 
+class ConfirmReplyRequest(BaseModel):
+    """需求确认回复"""
+    reply: str
+
+
 # ── API 端点 ──
 
 @app.get("/health")
@@ -150,8 +160,7 @@ async def test_task_endpoint(task_id: int, req: TestResultRequest) -> dict[str, 
         return {"error": f"任务当前状态为 {task.state.value}，无法处理测试结果"}
 
     if req.passed:
-        # 测试通过 → DONE，获取版本号
-        task.version = await get_next_version()
+        # 测试通过 → DONE，保留当前版本号（已在重试/修复时递增）
         task.transition(TaskState.DONE)
         task.test_notes = req.notes or "测试通过"
         await update_task(task)
@@ -189,7 +198,8 @@ async def retry_task_endpoint(task_id: int) -> dict[str, Any]:
     if task.state not in (TaskState.FAILED, TaskState.REPAIRING):
         return {"error": f"任务当前状态为 {task.state.value}，无法重试"}
 
-    # 重置到 QUEUED，清空错误信息
+    # 重置到 QUEUED，清空错误信息，版本号自动递增
+    task.version = Task.increment_version(task.version)
     task.state = TaskState.QUEUED
     task.error = None
     task.retries = 0
@@ -206,6 +216,50 @@ async def retry_task_endpoint(task_id: int) -> dict[str, Any]:
     return {"task": task.model_dump(mode="json")}
 
 
+@app.post("/tasks/{task_id}/pause")
+async def pause_task_endpoint(task_id: int) -> dict[str, Any]:
+    """暂停当前任务，将指定任务置顶优先执行"""
+    task = await get_task(task_id)
+    if not task:
+        return {"error": "任务不存在"}
+    if task.state == TaskState.FAILED:
+        return {"error": "已失败的任务无法置顶，请使用重试"}
+
+    # 标记为优先
+    task.is_priority = True
+    await update_task(task)
+    logger.info(
+        "任务 #%d 已置顶优先执行",
+        task_id,
+        extra={"task_id": str(task_id), "agent": "engine"},
+    )
+    await _on_state_change(task)
+    return {"task": task.model_dump(mode="json")}
+
+
+@app.post("/tasks/{task_id}/quick-execute")
+async def quick_execute_endpoint(task_id: int) -> dict[str, Any]:
+    """快速执行：跳过队列等待直接执行（风险操作）"""
+    global engine
+    task = await get_task(task_id)
+    if not task:
+        return {"error": "任务不存在"}
+    if task.state not in (TaskState.QUEUED,):
+        return {"error": f"任务当前状态为 {task.state.value}，仅排队中的任务可快速执行"}
+
+    # 标记为优先并立即进入流水线
+    task.is_priority = True
+    await update_task(task)
+    if engine:
+        await engine.submit_task(task.description)
+    logger.info(
+        "任务 #%d 触发快速执行",
+        task_id,
+        extra={"task_id": str(task_id), "agent": "engine"},
+    )
+    return {"task": task.model_dump(mode="json"), "warning": "跳过队列等待直接执行，可能导致前序任务中断"}
+
+
 @app.get("/tasks/check-duplicate")
 async def check_duplicate_endpoint(description: str) -> dict[str, Any]:
     """检查是否有相似任务"""
@@ -218,11 +272,168 @@ async def check_duplicate_endpoint(description: str) -> dict[str, Any]:
     return {"duplicate": False}
 
 
+@app.post("/tasks/{task_id}/confirm-reply")
+async def confirm_reply_endpoint(task_id: int, req: ConfirmReplyRequest) -> dict[str, Any]:
+    """用户回复需求确认问题，任务回到规划阶段"""
+    task = await get_task(task_id)
+    if not task:
+        return {"error": "任务不存在"}
+    if task.state != TaskState.CONFIRMING:
+        return {"error": f"任务当前状态为 {task.state.value}，无法回复确认"}
+
+    # 将用户回复追加到计划中，回到规划阶段让代理重新规划
+    task.plan = (task.plan or "") + "\n\n---\n用户补充信息：" + req.reply
+    task.transition(TaskState.PLANNING)
+    await update_task(task)
+    logger.info(
+        "任务 #%d 用户已回复需求确认，重新进入规划",
+        task_id,
+        extra={"task_id": str(task_id), "agent": "engine"},
+    )
+    await _on_state_change(task)
+    return {"task": task.model_dump(mode="json")}
+
+
+@app.post("/tasks/{task_id}/confirm-skip")
+async def confirm_skip_endpoint(task_id: int) -> dict[str, Any]:
+    """跳过需求确认，直接进入构建（风险操作）"""
+    task = await get_task(task_id)
+    if not task:
+        return {"error": "任务不存在"}
+    if task.state != TaskState.CONFIRMING:
+        return {"error": f"任务当前状态为 {task.state.value}，无法跳过确认"}
+
+    task.transition(TaskState.BUILDING)
+    await update_task(task)
+    logger.info(
+        "任务 #%d 跳过需求确认，直接进入构建",
+        task_id,
+        extra={"task_id": str(task_id), "agent": "engine"},
+    )
+    await _on_state_change(task)
+    return {
+        "task": task.model_dump(mode="json"),
+        "warning": "跳过需求确认，模型将自定义发挥，可能导致最终产出不符合预期",
+    }
+
+
+@app.post("/tasks/{task_id}/resume")
+async def resume_task_endpoint(task_id: int) -> dict[str, Any]:
+    """续跑失败任务：从失败点继续，不重置已有输出"""
+    task = await get_task(task_id)
+    if not task:
+        return {"error": "任务不存在"}
+    if task.state != TaskState.FAILED:
+        return {"error": f"任务当前状态为 {task.state.value}，仅失败任务可续跑"}
+
+    # 续跑：回到 QUEUED，保留已有输出和版本，清空错误
+    task.state = TaskState.QUEUED
+    task.error = None
+    task.retries = 0
+    # 不清空 plan/output，让引擎从失败点继续
+    await update_task(task)
+    logger.info(
+        "任务 #%d 触发续跑，从失败点继续",
+        task_id,
+        extra={"task_id": str(task_id), "agent": "engine"},
+    )
+    await _on_state_change(task)
+    return {"task": task.model_dump(mode="json")}
+
+
+@app.post("/tasks/{task_id}/delete")
+async def delete_task_endpoint(task_id: int) -> dict[str, Any]:
+    """软删除任务（移入回收站）"""
+    task = await get_task(task_id)
+    if not task:
+        return {"error": "任务不存在"}
+    if task.state in (TaskState.PLANNING, TaskState.BUILDING, TaskState.DOCUMENTING):
+        return {"error": "任务正在执行中，无法删除"}
+
+    task.is_deleted = True
+    await update_task(task)
+    logger.info("任务 #%d 已移入回收站", task_id, extra={"task_id": str(task_id), "agent": "engine"})
+    return {"task": task.model_dump(mode="json")}
+
+
+@app.post("/tasks/{task_id}/restore")
+async def restore_task_endpoint(task_id: int) -> dict[str, Any]:
+    """从回收站恢复任务"""
+    task = await get_task(task_id)
+    if not task:
+        return {"error": "任务不存在"}
+    if not task.is_deleted:
+        return {"error": "任务不在回收站中"}
+
+    task.is_deleted = False
+    await update_task(task)
+    logger.info("任务 #%d 已从回收站恢复", task_id, extra={"task_id": str(task_id), "agent": "engine"})
+    return {"task": task.model_dump(mode="json")}
+
+
+@app.delete("/tasks/{task_id}/permanent")
+async def permanent_delete_endpoint(task_id: int) -> dict[str, Any]:
+    """永久删除任务（需确认）"""
+    task = await get_task(task_id)
+    if not task:
+        return {"error": "任务不存在"}
+
+    # 检查本地文件是否存在
+    from .projects import get_task_dir, list_task_files
+    task_dir = get_task_dir(task_id, task.description)
+    has_files = task_dir.exists() and any(task_dir.iterdir())
+
+    # 删除数据库记录
+    async with get_session() as session:
+        row = await session.get(TaskRow, task_id)
+        if row:
+            await session.delete(row)
+            await session.commit()
+
+    warning = ""
+    if has_files:
+        warning = f"本地项目文件仍保留在: {task_dir}，请手动删除"
+
+    logger.info("任务 #%d 已永久删除", task_id, extra={"task_id": str(task_id), "agent": "engine"})
+    return {"deleted": True, "warning": warning}
+
+
+@app.get("/trash")
+async def list_trash_endpoint() -> list[dict[str, Any]]:
+    """列出回收站中的任务"""
+    tasks = await list_deleted_tasks()
+    return [t.model_dump(mode="json") for t in tasks]
+
+
+@app.get("/tasks/{task_id}/files")
+async def list_task_files_endpoint(task_id: int) -> dict[str, Any]:
+    """列出任务的项目文件"""
+    task = await get_task(task_id)
+    if not task:
+        return {"error": "任务不存在"}
+    from .projects import list_task_files
+    files = list_task_files(task_id, task.description)
+    return {"task_id": task_id, "files": files}
+
+
+@app.get("/tasks/{task_id}/files/{filename}")
+async def get_task_file_endpoint(task_id: int, filename: str):
+    """读取任务的项目文件内容"""
+    task = await get_task(task_id)
+    if not task:
+        return {"error": "任务不存在"}
+    from .projects import get_task_dir
+    filepath = get_task_dir(task_id, task.description) / filename
+    if not filepath.exists():
+        return {"error": "文件不存在"}
+    content = filepath.read_text(encoding="utf-8")
+    return {"filename": filename, "content": content}
+
+
 async def _auto_git_commit(task: Task) -> None:
     """任务完成后自动 git commit"""
     import asyncio as _aio
     try:
-        # git add 数据目录和配置
         proc = await _aio.create_subprocess_exec(
             "git", "add", "data/", "config.yaml",
             stdout=_aio.subprocess.PIPE,
@@ -230,8 +441,7 @@ async def _auto_git_commit(task: Task) -> None:
         )
         await proc.communicate()
 
-        # git commit
-        msg = f"任务 #{task.id} 完成 [{task.version}]: {task.description[:50]}"
+        msg = f"[完成] 任务 #{task.id} [{task.version}]: {task.description[:50]}"
         proc = await _aio.create_subprocess_exec(
             "git", "commit", "-m", msg,
             stdout=_aio.subprocess.PIPE,
@@ -246,6 +456,60 @@ async def _auto_git_commit(task: Task) -> None:
                 logger.warning("自动提交失败: %s", err[:200], extra={"task_id": "-", "agent": "engine"})
     except Exception as e:
         logger.warning("自动提交异常: %s", str(e)[:200], extra={"task_id": "-", "agent": "engine"})
+
+
+class GitCommitRequest(BaseModel):
+    """手动 Git 提交请求"""
+    message: str
+    files: list[str] = ["data/", "config.yaml"]
+
+
+@app.post("/git/commit")
+async def git_commit_endpoint(req: GitCommitRequest) -> dict[str, Any]:
+    """手动触发 Git 提交"""
+    import asyncio as _aio
+    try:
+        proc = await _aio.create_subprocess_exec(
+            "git", "add", *req.files,
+            stdout=_aio.subprocess.PIPE,
+            stderr=_aio.subprocess.PIPE,
+        )
+        await proc.communicate()
+
+        proc = await _aio.create_subprocess_exec(
+            "git", "commit", "-m", req.message,
+            stdout=_aio.subprocess.PIPE,
+            stderr=_aio.subprocess.PIPE,
+        )
+        stdout, stderr = await proc.communicate()
+        if proc.returncode == 0:
+            return {"success": True, "message": req.message}
+        else:
+            err = stderr.decode("utf-8", errors="replace").strip()
+            return {"success": False, "error": err[:300]}
+    except Exception as e:
+        return {"success": False, "error": str(e)[:300]}
+
+
+@app.post("/git/push")
+async def git_push_endpoint() -> dict[str, Any]:
+    """一键 Git Push"""
+    import asyncio as _aio
+    try:
+        proc = await _aio.create_subprocess_exec(
+            "git", "push",
+            stdout=_aio.subprocess.PIPE,
+            stderr=_aio.subprocess.PIPE,
+        )
+        stdout, stderr = await proc.communicate()
+        out = stdout.decode("utf-8", errors="replace").strip()
+        err = stderr.decode("utf-8", errors="replace").strip()
+        if proc.returncode == 0:
+            return {"success": True, "output": out or err}
+        else:
+            return {"success": False, "error": err[:500]}
+    except Exception as e:
+        return {"success": False, "error": str(e)[:300]}
 
 
 @app.get("/tasks")

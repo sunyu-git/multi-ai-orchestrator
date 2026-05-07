@@ -19,11 +19,12 @@ class ConnectionManager:
     async def connect(self, ws: WebSocket) -> None:
         await ws.accept()
         self._connections.append(ws)
-        logger.info("WebSocket 客户端已连接 (共 %d)", len(self._connections))
+        logger.debug("WebSocket 客户端已连接 (共 %d)", len(self._connections))
 
     def disconnect(self, ws: WebSocket) -> None:
-        self._connections.remove(ws)
-        logger.info("WebSocket 客户端已断开 (共 %d)", len(self._connections))
+        if ws in self._connections:
+            self._connections.remove(ws)
+        logger.debug("WebSocket 客户端已断开 (共 %d)", len(self._connections))
 
     async def broadcast(self, data: dict[str, Any]) -> None:
         """向所有客户端广播 JSON 消息"""

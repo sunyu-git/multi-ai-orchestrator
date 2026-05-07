@@ -2,23 +2,44 @@ agents:
   claude:
     path: claude
     timeout: 300
-    prompt_template: "你是一个规划代理。给定这个任务：{description}。输出一个结构化的实现计划（markdown格式）。"
+    prompt_template: 你是一个规划代理。给定这个任务：{description}。输出一个结构化的实现计划（markdown格式）。
+    api_key: ''
+    model: ''
+    base_url: ''
+    provider: ''
+    provider_type: api
   codex:
     path: codex
     timeout: 600
-    prompt_template: "实现这个计划：\n\n{plan}\n\n编写代码并输出。"
+    prompt_template: '实现这个计划：
 
+
+      {plan}
+
+
+      编写代码并输出。'
+    api_key: sk-282a8df13ca74f6886bffa685235da51
+    model: deepseek-v4-pro
+    base_url: https://api.deepseek.com
+    provider: deepseek
+    provider_type: api
+  writer:
+    path: writer
+    timeout: 300
+    prompt_template: ''
+    api_key: sk-23d3dbb07c8a4e769f677aa6a59f86a8
+    model: deepseek-v4-pro
+    base_url: https://api.deepseek.com
+    provider: deepseek
+    provider_type: api
 orchestrator:
   max_retries: 2
-  poll_interval: 1
-
+  poll_interval: 1.0
 database:
   path: ./data/orchestrator.db
-
 server:
   host: 127.0.0.1
   port: 8000
-
 logging:
   level: INFO
   format: structured

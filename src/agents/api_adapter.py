@@ -1,6 +1,7 @@
 """通用 API 适配器 - 支持 OpenAI 兼容格式和 Anthropic 原生格式"""
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from typing import Awaitable, Callable
@@ -63,20 +64,27 @@ class APIAdapter(BaseAgent):
                 base_url=self.config.base_url or None,
                 timeout=self.config.timeout,
             )
-            stream = await client.chat.completions.create(
-                model=self.config.model,
-                messages=[{"role": "user", "content": prompt}],
-                stream=True,
-            )
 
-            full_text = ""
-            async for chunk in stream:
-                delta = ""
-                if chunk.choices and chunk.choices[0].delta:
-                    delta = chunk.choices[0].delta.content or ""
-                full_text += delta
-                if on_chunk and delta:
-                    await on_chunk(delta)
+            async def _stream_call():
+                stream = await client.chat.completions.create(
+                    model=self.config.model,
+                    messages=[{"role": "user", "content": prompt}],
+                    stream=True,
+                )
+                text = ""
+                async for chunk in stream:
+                    delta = ""
+                    if chunk.choices and chunk.choices[0].delta:
+                        delta = chunk.choices[0].delta.content or ""
+                    text += delta
+                    if on_chunk and delta:
+                        await on_chunk(delta)
+                return text
+
+            # 总超时保护：防止流式读取无限等待
+            full_text = await asyncio.wait_for(
+                _stream_call(), timeout=self.config.timeout
+            )
 
             duration = time.monotonic() - start
             if not full_text.strip():
@@ -92,6 +100,18 @@ class APIAdapter(BaseAgent):
                 duration_seconds=duration,
             )
 
+        except asyncio.TimeoutError:
+            duration = time.monotonic() - start
+            logger.error(
+                "OpenAI 兼容 API 调用超时 (%ds)",
+                self.config.timeout,
+                extra={"task_id": "-", "agent": self.name},
+            )
+            return AgentResult(
+                success=False,
+                error=f"API 调用超时 ({self.config.timeout}s)",
+                duration_seconds=duration,
+            )
         except Exception as e:
             duration = time.monotonic() - start
             logger.error(
@@ -121,17 +141,24 @@ class APIAdapter(BaseAgent):
         start = time.monotonic()
         try:
             client = anthropic.AsyncAnthropic(api_key=self.config.api_key)
-            full_text = ""
 
-            async with client.messages.stream(
-                model=self.config.model,
-                max_tokens=4096,
-                messages=[{"role": "user", "content": prompt}],
-            ) as stream:
-                async for text in stream.text_stream:
-                    full_text += text
-                    if on_chunk:
-                        await on_chunk(text)
+            async def _stream_call():
+                text = ""
+                async with client.messages.stream(
+                    model=self.config.model,
+                    max_tokens=4096,
+                    messages=[{"role": "user", "content": prompt}],
+                ) as stream:
+                    async for chunk in stream.text_stream:
+                        text += chunk
+                        if on_chunk:
+                            await on_chunk(chunk)
+                return text
+
+            # 总超时保护：防止流式读取无限等待
+            full_text = await asyncio.wait_for(
+                _stream_call(), timeout=self.config.timeout
+            )
 
             duration = time.monotonic() - start
             if not full_text.strip():
@@ -147,6 +174,18 @@ class APIAdapter(BaseAgent):
                 duration_seconds=duration,
             )
 
+        except asyncio.TimeoutError:
+            duration = time.monotonic() - start
+            logger.error(
+                "Anthropic API 调用超时 (%ds)",
+                self.config.timeout,
+                extra={"task_id": "-", "agent": self.name},
+            )
+            return AgentResult(
+                success=False,
+                error=f"API 调用超时 ({self.config.timeout}s)",
+                duration_seconds=duration,
+            )
         except Exception as e:
             duration = time.monotonic() - start
             logger.error(

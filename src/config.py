@@ -50,6 +50,7 @@ class AppConfig(BaseModel):
     database: DatabaseConfig = Field(default_factory=DatabaseConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
+    projects_root: str = "./data/projects"  # 本地项目文件根目录
 
 
 _CONFIG: AppConfig | None = None

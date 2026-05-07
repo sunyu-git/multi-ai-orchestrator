@@ -31,6 +31,8 @@ class TaskRow(Base):
     version = Column(String(20), nullable=False, default="v0.1")
     conversation_id = Column(String(100), nullable=True)
     test_notes = Column(Text, nullable=True)
+    is_priority = Column(Integer, nullable=False, default=0)  # 0=普通, 1=优先
+    is_deleted = Column(Integer, nullable=False, default=0)  # 0=正常, 1=已删除(回收站)
     created_at = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
     updated_at = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
 
@@ -86,6 +88,18 @@ async def _migrate_columns(conn) -> None:
     except Exception:
         pass
 
+    # 检查并添加 is_priority 列
+    try:
+        await conn.execute(text("ALTER TABLE tasks ADD COLUMN is_priority INTEGER DEFAULT 0"))
+    except Exception:
+        pass
+
+    # 检查并添加 is_deleted 列
+    try:
+        await conn.execute(text("ALTER TABLE tasks ADD COLUMN is_deleted INTEGER DEFAULT 0"))
+    except Exception:
+        pass
+
 
 def get_session() -> AsyncSession:
     """获取数据库会话"""
@@ -116,6 +130,8 @@ def _row_to_task(row: TaskRow) -> Task:
         version=row.version or "v0.1",
         conversation_id=row.conversation_id,
         test_notes=row.test_notes,
+        is_priority=bool(row.is_priority),
+        is_deleted=bool(row.is_deleted),
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
@@ -155,6 +171,8 @@ async def update_task(task: Task) -> Task:
         row.version = task.version
         row.conversation_id = task.conversation_id
         row.test_notes = task.test_notes
+        row.is_priority = int(task.is_priority)
+        row.is_deleted = int(task.is_deleted)
         row.updated_at = datetime.now(timezone.utc)
         await session.commit()
         await session.refresh(row)
@@ -162,20 +180,29 @@ async def update_task(task: Task) -> Task:
 
 
 async def list_tasks() -> list[Task]:
-    """列出所有任务"""
+    """列出所有未删除的任务"""
     async with get_session() as session:
         from sqlalchemy import select
         result = await session.execute(
-            select(TaskRow).order_by(TaskRow.created_at.desc())
+            select(TaskRow).where(TaskRow.is_deleted == 0).order_by(TaskRow.created_at.desc())
+        )
+        return [_row_to_task(row) for row in result.scalars().all()]
+
+
+async def list_deleted_tasks() -> list[Task]:
+    """列出回收站中的任务"""
+    async with get_session() as session:
+        from sqlalchemy import select
+        result = await session.execute(
+            select(TaskRow).where(TaskRow.is_deleted == 1).order_by(TaskRow.updated_at.desc())
         )
         return [_row_to_task(row) for row in result.scalars().all()]
 
 
 async def get_active_task() -> Optional[Task]:
-    """获取当前活跃任务（严格串行：只返回队列中最前面的 QUEUED 或进行中的任务）"""
+    """获取当前活跃任务（严格串行：优先级任务优先，同级 FIFO）"""
     async with get_session() as session:
         from sqlalchemy import select
-        # 优先返回正在进行中的任务（不包含 TESTING/REPAIRING/DONE/FAILED）
         result = await session.execute(
             select(TaskRow).where(
                 TaskRow.state.in_([
@@ -184,40 +211,34 @@ async def get_active_task() -> Optional[Task]:
                     TaskState.BUILDING.value,
                     TaskState.DOCUMENTING.value,
                 ])
+            ).order_by(
+                TaskRow.is_priority.desc(),  # 优先级任务排前面
+                TaskRow.created_at.asc(),     # 同级按创建时间 FIFO
+            ).limit(1)
+        )
+        row = result.scalar_one_or_none()
+        return _row_to_task(row) if row else None
+
+
+async def get_confirming_task() -> Optional[Task]:
+    """获取处于「需求待确认」状态的任务"""
+    async with get_session() as session:
+        from sqlalchemy import select
+        result = await session.execute(
+            select(TaskRow).where(
+                TaskRow.state == TaskState.CONFIRMING.value
             ).order_by(TaskRow.created_at.asc()).limit(1)
         )
         row = result.scalar_one_or_none()
         return _row_to_task(row) if row else None
 
 
-async def get_next_version() -> str:
-    """获取下一个版本号（v0.1, v0.2, ..., v0.9, v1.0, ...）"""
-    async with get_session() as session:
-        from sqlalchemy import select, func
-        # 获取所有已完成任务的版本号
-        result = await session.execute(
-            select(TaskRow.version).where(
-                TaskRow.state == TaskState.DONE.value
-            ).order_by(TaskRow.id.desc())
-        )
-        versions = [row[0] for row in result.fetchall() if row[0]]
-
-    if not versions:
+async def get_next_version(task_id: int) -> str:
+    """获取指定任务的下一个版本号（按任务独立递增）"""
+    task = await get_task(task_id)
+    if not task:
         return "v0.1"
-
-    # 解析最新版本号并递增
-    latest = versions[0]
-    try:
-        parts = latest.lstrip('v').split('.')
-        minor = int(parts[1]) if len(parts) > 1 else 0
-        major = int(parts[0])
-        minor += 1
-        if minor >= 10:
-            major += 1
-            minor = 0
-        return f"v{major}.{minor}"
-    except (ValueError, IndexError):
-        return "v0.1"
+    return Task.increment_version(task.version)
 
 
 async def check_duplicate(description: str) -> Optional[Task]:
@@ -247,22 +268,20 @@ async def check_duplicate(description: str) -> Optional[Task]:
     return None
 
 
-async def recover_stale_tasks() -> int:
-    """启动时将 PLANNING/BUILDING/DOCUMENTING 状态的任务标记为 FAILED"""
+async def recover_stale_tasks() -> list[Task]:
+    """启动时恢复中断的任务：保持原状态，让引擎自动续跑"""
     async with get_session() as session:
-        from sqlalchemy import update
+        from sqlalchemy import select
         result = await session.execute(
-            update(TaskRow).where(
+            select(TaskRow).where(
                 TaskRow.state.in_([
                     TaskState.PLANNING.value,
+                    TaskState.CONFIRMING.value,
                     TaskState.BUILDING.value,
                     TaskState.DOCUMENTING.value,
                 ])
-            ).values(
-                state=TaskState.FAILED.value,
-                error="服务重启，任务被中断",
-                updated_at=datetime.now(timezone.utc),
             )
         )
-        await session.commit()
-        return result.rowcount
+        rows = result.scalars().all()
+        tasks = [_row_to_task(row) for row in rows]
+        return tasks

@@ -213,32 +213,16 @@ export default function App() {
 
   return (
     <div className="min-h-screen p-4 max-w-[1800px] mx-auto">
-      <header className="mb-4">
-        <div className="flex items-center justify-between">
-          <div>
-            <h1 className="text-xl font-bold text-white">多AI协同编排器</h1>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Claude 规划 → Codex 构建 → Writer 文档 → 测试验证 → 版本封版
-            </p>
-          </div>
-          <div className="flex items-center gap-4">
-            <button
-              onClick={() => setPage('settings')}
-              className="text-xs text-slate-400 hover:text-white border border-slate-600 hover:border-slate-400 px-3 py-1.5 rounded-lg transition-colors"
-            >
-              代理配置
-            </button>
-            <div className="flex items-center gap-2">
-              <span
-                className={`w-2 h-2 rounded-full ${
-                  connected ? 'bg-emerald-400' : 'bg-red-400'
-                }`}
-              />
-              <span className="text-xs text-slate-500">
-                {connected ? '已连接' : '连接中...'}
-              </span>
-            </div>
-          </div>
+      <header className="flex items-center justify-between mb-4">
+        <h1 className="text-lg font-semibold text-white">多AI协同编排器</h1>
+        <div className="flex items-center gap-3">
+          <button
+            onClick={() => setPage('settings')}
+            className="text-[11px] text-slate-500 hover:text-slate-300 transition-colors"
+          >
+            配置
+          </button>
+          <span className={`w-1.5 h-1.5 rounded-full ${connected ? 'bg-emerald-400' : 'bg-red-400'}`} />
         </div>
       </header>
 
