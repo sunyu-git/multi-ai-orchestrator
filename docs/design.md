@@ -283,9 +283,28 @@ Python `logging` 模块，结构化输出到标准输出：
 ```
 每条日志包含：时间戳、级别、task_id、代理、状态、消息。正常使用用 `logging.INFO`，开发用 `logging.DEBUG`。
 
+### 前端架构
+
+```
+frontend/src/
+├── App.tsx              # 主应用：状态管理 + API 调用
+├── types.ts             # TypeScript 类型定义
+├── hooks/
+│   └── useWebSocket.ts  # WebSocket 钩子（自动重连）
+└── components/
+    ├── KanbanBoard.tsx   # 五列看板（排队/规划/构建/完成/失败）
+    ├── TaskCard.tsx      # 任务卡片（状态颜色 + 详情展开）
+    └── TaskForm.tsx      # 任务提交表单
+```
+
+- **状态管理：** React useState + useCallback，无外部状态库
+- **WebSocket：** 自定义 useWebSocket 钩子，3秒自动重连
+- **样式：** TailwindCSS，深色主题（slate 色系）
+- **代理：** Vite 开发服务器代理 `/api` 和 `/ws` 到后端
+
 ### 技术栈（Phase 1）
-- **后端：** Python 3.11+，FastAPI，SQLAlchemy + aiosqlite，asyncio
-- **前端：** React 18+，TypeScript，TailwindCSS，Vite
+- **后端：** Python 3.14，FastAPI，SQLAlchemy + aiosqlite，asyncio
+- **前端：** React 19，TypeScript，TailwindCSS，Vite
 - **数据库：** SQLite（WAL模式）
 - **进程管理：** asyncio.create_subprocess_exec
 - **实时通信：** WebSocket（FastAPI原生）
@@ -331,11 +350,9 @@ Phase 1仅本地开发。不需要部署流水线。
 5. ✅ **构建Claude适配器**：子进程 stdin 管道 + 输出清洗 + 超时处理
 6. ✅ **构建编排器**：任务轮询 + 顺序路由 + 重试逻辑
 7. ✅ **构建WebSocket层**：状态转换广播
-8. **构建仪表盘UI**（待做）：React + TailwindCSS，三列看板，WebSocket 消费者
+8. ✅ **构建仪表盘UI**：React + TailwindCSS，五列看板，WebSocket 消费者
 9. ✅ **构建Codex适配器**：回退到 OpenAI SDK（`o4-mini`）
-10. **错误处理完善**（待做）：前端重连、更多边界情况
-
-步骤1-7和9的后端已完成。步骤8是视觉回报——前端仪表盘。
+10. **端到端测试**（待做）：启动前后端，提交任务，验证完整流水线
 
 ## 作业
 
