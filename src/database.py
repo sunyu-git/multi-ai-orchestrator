@@ -117,6 +117,13 @@ async def close_db() -> None:
         _session_factory = None
 
 
+def _ensure_utc(dt: datetime | None) -> datetime | None:
+    """SQLite 不保存时区信息，读回时补上 UTC 标记，确保前端能正确解析"""
+    if dt is not None and dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
 def _row_to_task(row: TaskRow) -> Task:
     """ORM 行 → 领域模型"""
     return Task(
@@ -132,8 +139,8 @@ def _row_to_task(row: TaskRow) -> Task:
         test_notes=row.test_notes,
         is_priority=bool(row.is_priority),
         is_deleted=bool(row.is_deleted),
-        created_at=row.created_at,
-        updated_at=row.updated_at,
+        created_at=_ensure_utc(row.created_at),
+        updated_at=_ensure_utc(row.updated_at),
     )
 
 

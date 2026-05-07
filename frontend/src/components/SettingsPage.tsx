@@ -400,23 +400,35 @@ export function SettingsDrawer({ open, onClose }: { open: boolean; onClose: () =
 
   if (!open) return null
 
+  const connectedCount = Object.values(agentStatuses).filter(s => s.connected).length
+  const totalAgents = DEFAULT_AGENTS.length
+  const allConnected = connectedCount === totalAgents
+
   return (
     <>
       {/* 遮罩 */}
       <div className="fixed inset-0 z-40 bg-black/40 backdrop-blur-sm" onClick={onClose} />
       {/* 抽屉 */}
-      <div className="fixed right-0 top-0 bottom-0 z-50 w-[440px] max-w-[90vw] bg-slate-900 border-l border-slate-700 flex flex-col">
+      <div className="fixed right-0 top-0 bottom-0 z-50 w-[480px] max-w-[90vw] bg-slate-900 border-l border-slate-700 flex flex-col shadow-2xl">
+
         {/* 头部 */}
-        <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800 shrink-0">
-          <div>
-            <h2 className="text-base font-semibold text-white">代理配置</h2>
-            <p className="text-[11px] text-slate-500 mt-0.5 font-mono">{rawPath}</p>
+        <div className="shrink-0 px-5 py-4 border-b border-slate-800">
+          <div className="flex items-center justify-between mb-1">
+            <div className="flex items-center gap-2.5">
+              <div className={`w-2 h-2 rounded-full ${allConnected ? 'bg-emerald-400' : connectedCount > 0 ? 'bg-yellow-400' : 'bg-red-400'}`} />
+              <h2 className="text-base font-semibold text-white">系统配置</h2>
+            </div>
+            <button onClick={onClose} className="text-slate-400 hover:text-white text-xl leading-none transition-colors">&times;</button>
           </div>
-          <button onClick={onClose} className="text-slate-400 hover:text-white text-xl leading-none">&times;</button>
+          <div className="flex items-center gap-3 text-[11px] text-slate-500">
+            <span>{totalAgents} 个代理 · {connectedCount} 个已连接</span>
+            <span className="text-slate-600">|</span>
+            <span className="font-mono text-slate-600 truncate max-w-[280px]" title={rawPath}>{rawPath}</span>
+          </div>
         </div>
 
         {/* 内容 */}
-        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
           {message && (
             <div className={`px-3 py-2 rounded-lg text-xs ${
               message.type === 'ok' ? 'bg-emerald-900/40 border border-emerald-700 text-emerald-300' : 'bg-red-900/40 border border-red-700 text-red-300'
@@ -427,41 +439,70 @@ export function SettingsDrawer({ open, onClose }: { open: boolean; onClose: () =
             <div className="text-center py-10 text-slate-500 text-sm">加载中...</div>
           ) : (
             <>
-              {DEFAULT_AGENTS.map((name) => (
-                <AgentForm
-                  key={name}
-                  name={name}
-                  config={configData?.config?.agents[name]}
-                  status={agentStatuses[name]}
-                  onSave={handleSaveAgent}
-                  saving={saving}
-                />
-              ))}
+              {/* 代理配置区 */}
+              <div>
+                <h3 className="text-[11px] font-medium text-slate-500 uppercase tracking-wider mb-3">代理配置</h3>
+                <div className="space-y-3">
+                  {DEFAULT_AGENTS.map((name) => (
+                    <AgentForm
+                      key={name}
+                      name={name}
+                      config={configData?.config?.agents[name]}
+                      status={agentStatuses[name]}
+                      onSave={handleSaveAgent}
+                      saving={saving}
+                    />
+                  ))}
+                </div>
+              </div>
+
+              {/* 分隔 */}
+              <div className="border-t border-slate-800" />
 
               {/* 编排器参数 */}
               {configData?.config?.orchestrator && (
-                <div className="bg-slate-800/40 rounded-lg border border-slate-700/50 px-4 py-3">
-                  <h3 className="text-sm font-medium text-white mb-2">编排器</h3>
-                  <div className="grid grid-cols-2 gap-2 text-xs">
-                    <div><span className="text-slate-500">最大重试：</span><span className="text-slate-300 font-mono">{configData.config.orchestrator.max_retries}</span></div>
-                    <div><span className="text-slate-500">轮询间隔：</span><span className="text-slate-300 font-mono">{configData.config.orchestrator.poll_interval}s</span></div>
+                <div>
+                  <h3 className="text-[11px] font-medium text-slate-500 uppercase tracking-wider mb-3">编排器</h3>
+                  <div className="bg-slate-800/40 rounded-lg border border-slate-700/50 px-4 py-3">
+                    <div className="grid grid-cols-2 gap-3">
+                      <div className="bg-slate-900/50 rounded-lg px-3 py-2.5">
+                        <div className="text-[10px] text-slate-500 mb-0.5">最大重试次数</div>
+                        <div className="text-lg font-mono text-white">{configData.config.orchestrator.max_retries}</div>
+                      </div>
+                      <div className="bg-slate-900/50 rounded-lg px-3 py-2.5">
+                        <div className="text-[10px] text-slate-500 mb-0.5">轮询间隔</div>
+                        <div className="text-lg font-mono text-white">{configData.config.orchestrator.poll_interval}<span className="text-xs text-slate-500 ml-1">s</span></div>
+                      </div>
+                    </div>
                   </div>
                 </div>
               )}
 
+              {/* 分隔 */}
+              <div className="border-t border-slate-800" />
+
               {/* 原始 YAML */}
-              <button onClick={() => setShowRaw(!showRaw)}
-                className="flex items-center justify-between w-full text-sm text-slate-400 hover:text-slate-300">
-                <span>config.yaml 原始内容</span>
-                <span className="text-xs">{showRaw ? '收起' : '展开'}</span>
-              </button>
-              {showRaw && (
-                <pre className="p-3 rounded-lg bg-slate-900 text-[11px] text-slate-300 font-mono overflow-auto max-h-64 whitespace-pre-wrap">
-                  {rawYaml || '# 空'}
-                </pre>
-              )}
+              <div>
+                <button onClick={() => setShowRaw(!showRaw)}
+                  className="flex items-center justify-between w-full text-[11px] text-slate-500 hover:text-slate-300 transition-colors uppercase tracking-wider font-medium">
+                  <span>config.yaml 原始内容</span>
+                  <span className={`transition-transform ${showRaw ? 'rotate-180' : ''}`}>▾</span>
+                </button>
+                {showRaw && (
+                  <pre className="mt-2 p-3 rounded-lg bg-slate-950 border border-slate-800 text-[11px] text-slate-300 font-mono overflow-auto max-h-64 whitespace-pre-wrap">
+                    {rawYaml || '# 空'}
+                  </pre>
+                )}
+              </div>
             </>
           )}
+        </div>
+
+        {/* 底部 */}
+        <div className="shrink-0 px-5 py-3 border-t border-slate-800 flex items-center justify-between text-[10px] text-slate-600">
+          <span>多AI协同编排器</span>
+          <button onClick={() => { fetchConfig(); fetchAgentStatus() }}
+            className="text-blue-400 hover:text-blue-300 transition-colors">刷新状态</button>
         </div>
       </div>
     </>

@@ -51,7 +51,9 @@ export function TaskCard({ task, stream, onTestPass, onTestFail, onRetry, onConf
   const [showDetail, setShowDetail] = useState(false)
   const [testNotes, setTestNotes] = useState('')
   const [confirmReply, setConfirmReply] = useState('')
-  const [files, setFiles] = useState<{ name: string; size: number }[]>([])
+  const [files, setFiles] = useState<{ name: string; path: string; size: number }[]>([])
+  const [previewFile, setPreviewFile] = useState<{ name: string; content: string } | null>(null)
+  const [copiedFile, setCopiedFile] = useState<string | null>(null)
 
   const colors = STATE_COLORS[task.state]
   const label = STATE_LABELS[task.state]
@@ -66,6 +68,23 @@ export function TaskCard({ task, stream, onTestPass, onTestFail, onRetry, onConf
       const data = await res.json()
       setFiles(data.files || [])
     } catch { setFiles([]) }
+  }
+
+  const handlePreviewFile = async (filename: string) => {
+    try {
+      const res = await fetch(`/api/tasks/${task.id}/files/${encodeURIComponent(filename)}`)
+      const data = await res.json()
+      if (data.content) {
+        setPreviewFile({ name: filename, content: data.content })
+      }
+    } catch { /* ignore */ }
+  }
+
+  const handleCopyPath = (path: string) => {
+    navigator.clipboard.writeText(path).then(() => {
+      setCopiedFile(path)
+      setTimeout(() => setCopiedFile(null), 1500)
+    })
   }
 
   return (
@@ -251,14 +270,42 @@ export function TaskCard({ task, stream, onTestPass, onTestFail, onRetry, onConf
             {/* 项目文件 */}
             {files.length > 0 && (
               <div className="mb-3">
-                <h4 className="text-xs font-medium text-slate-400 mb-1">项目文件</h4>
-                <div className="bg-slate-900/50 rounded p-2.5 space-y-0.5">
+                <h4 className="text-xs font-medium text-slate-400 mb-1">项目文件 ({files.length})</h4>
+                <div className="bg-slate-900/50 rounded divide-y divide-slate-700/50">
                   {files.map((f) => (
-                    <div key={f.name} className="flex items-center justify-between text-[11px]">
-                      <span className="text-blue-400 font-mono">{f.name}</span>
-                      <span className="text-slate-600">{(f.size / 1024).toFixed(1)}KB</span>
+                    <div key={f.name} className="flex items-center justify-between px-2.5 py-2 hover:bg-slate-800/40 transition-colors group/file">
+                      <span className="text-[11px] text-blue-400 font-mono truncate max-w-[180px]" title={f.path}>{f.name}</span>
+                      <div className="flex items-center gap-1 opacity-0 group-hover/file:opacity-100 transition-opacity">
+                        <button onClick={() => handlePreviewFile(f.name)}
+                          className="text-[10px] px-1.5 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-300 transition-colors">
+                          预览
+                        </button>
+                        <button onClick={() => handleCopyPath(f.path)}
+                          className="text-[10px] px-1.5 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-300 transition-colors">
+                          {copiedFile === f.path ? '已复制' : '复制路径'}
+                        </button>
+                        <span className="text-[10px] text-slate-600 min-w-[35px] text-right">{(f.size / 1024).toFixed(1)}KB</span>
+                      </div>
                     </div>
                   ))}
+                </div>
+              </div>
+            )}
+
+            {/* 文件预览弹窗 */}
+            {previewFile && (
+              <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 backdrop-blur-sm"
+                onClick={() => setPreviewFile(null)}>
+                <div className="bg-slate-800 rounded-xl border border-slate-600 max-w-2xl w-full mx-4 max-h-[85vh] flex flex-col"
+                  onClick={(e) => e.stopPropagation()}>
+                  <div className="flex items-center justify-between px-4 py-3 border-b border-slate-700 shrink-0">
+                    <h3 className="text-sm font-medium text-white font-mono">{previewFile.name}</h3>
+                    <button onClick={() => setPreviewFile(null)}
+                      className="text-slate-400 hover:text-white text-lg leading-none">&times;</button>
+                  </div>
+                  <pre className="flex-1 overflow-auto p-4 text-xs text-slate-300 font-mono whitespace-pre-wrap break-all">
+                    {previewFile.content}
+                  </pre>
                 </div>
               </div>
             )}
