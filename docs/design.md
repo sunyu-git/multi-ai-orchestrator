@@ -168,27 +168,31 @@ stdout, stderr = await asyncio.wait_for(
 - 存储到：`./data/tasks/{id}/plan.md`（完整）+ `task.plan_preview`（前500字符）
 - 超时：300秒（5分钟）
 
-**Codex 适配器：**
+**Codex 适配器（OpenAI SDK 回退方案）：**
+
+Codex CLI (`codex exec`) 存在 Cloudflare 403 问题，无法在当前环境使用。
+回退方案：使用 OpenAI Python SDK 直接调用 API。
+
 ```python
-proc = await asyncio.create_subprocess_exec(
-    "codex", "exec", "--quiet",
-    stdin=asyncio.subprocess.PIPE,
-    stdout=asyncio.subprocess.PIPE,
-    stderr=asyncio.subprocess.PIPE,
-)
-prompt = f"实现这个计划：\n\n{plan_text}\n\n编写代码并输出。"
-stdout, stderr = await asyncio.wait_for(
-    proc.communicate(input=prompt.encode()),
-    timeout=600
+from openai import AsyncOpenAI
+
+client = AsyncOpenAI(timeout=600)
+response = await client.responses.create(
+    model="o4-mini",
+    input=prompt,
+    instructions="你是一个代码实现代理。根据计划编写完整、可运行的代码。",
 )
 ```
-- 输出：从标准输出捕获的代码
-- 存储到：`./data/tasks/{id}/impl/`（完整）+ `task.implementation_preview`（前500字符）
+- 模型可通过环境变量 `OPENAI_MODEL` 覆盖（默认 `o4-mini`）
+- 输出：从响应中提取文本内容
 - 超时：600秒（10分钟）
 
-**输出清洗：** 去除ANSI颜色码（`\x1b[...m`），移除进度条行，如果代理使用分隔符则提取分隔符之间的内容。如果输出 < 10字符或匹配错误模式（如 `command not found`、`Error:`、`Traceback`），视为垃圾输出。
+**输出清洗：** 去除ANSI颜色码（`\x1b[...m`），移除进度条行。如果输出 < 10字符或匹配错误模式（如 `command not found`、`Error:`、`Traceback`），视为垃圾输出。
 
-**验证步骤（阻塞）：** 在构建适配器之前，验证 `claude --print` 和 `codex exec --quiet` 是否接受stdin并返回干净的标准输出。如果不工作，回退到API调用：Claude用Anthropic Python SDK，Codex用OpenAI SDK。
+**CLI 验证结果：**
+- `claude --print "hello"` → 成功，返回干净的标准输出
+- `codex exec "hello" --skip-git-repo-check -s read-only` → 失败，Cloudflare 403 Forbidden
+- 结论：Claude 适配器使用 subprocess 管道，Codex 适配器回退到 OpenAI SDK
 
 ### 任务路由（v1）
 
@@ -295,7 +299,7 @@ Python `logging` 模块，结构化输出到标准输出：
 
 ## 未解决的问题
 
-1. **CLI验证：** 需要验证 `claude --print` 和 `codex exec --quiet` 是否接受stdin并返回干净的标准输出。这是阻塞步骤——如果不工作，切换到基于API的方案。
+1. ~~**CLI验证：**~~ 已完成。`claude --print` 正常工作，`codex exec` 因 Cloudflare 403 不可用，已回退到 OpenAI SDK。
 
 ## 测试策略
 
@@ -320,18 +324,18 @@ Phase 1仅本地开发。不需要部署流水线。
 
 ## 后续步骤
 
-1. **搭建项目**（1-2小时）：`mkdir multi-ai-orchestrator && cd multi-ai-orchestrator && python -m venv venv && pip install fastapi uvicorn sqlalchemy aiosqlite pyyaml websockets`
-2. **验证CLI模式**（30分钟）：测试 `claude --print "hello"` 和 `codex exec "hello" --quiet`——确认返回干净的标准输出
-3. **构建数据模型**（1小时）：Pydantic模型——Task、AgentResult、TaskState
-4. **构建SQLite层**（1小时）：SQLAlchemy模型 + 异步CRUD操作，WAL模式
-5. **构建Claude适配器**（2小时）：子进程启动器 + 输出解析 + 超时处理
-6. **构建编排器**（2小时）：任务轮询 + 顺序路由 + 重试逻辑
-7. **构建WebSocket层**（1小时）：状态转换广播到已连接的客户端
-8. **构建仪表盘UI**（3-4小时）：React + TailwindCSS，三列看板，WebSocket消费者
-9. **构建Codex适配器**（1小时）：第二个代理，与Claude适配器相同的模式
-10. **错误处理完善**（1-2小时）：超时、重试、失败状态、重连
+1. ✅ **搭建项目**：已完成
+2. ✅ **验证CLI模式**：`claude --print` 正常，`codex exec` 回退到 OpenAI SDK
+3. ✅ **构建数据模型**：Pydantic 模型已完成
+4. ✅ **构建SQLite层**：SQLAlchemy + aiosqlite，WAL 模式
+5. ✅ **构建Claude适配器**：子进程 stdin 管道 + 输出清洗 + 超时处理
+6. ✅ **构建编排器**：任务轮询 + 顺序路由 + 重试逻辑
+7. ✅ **构建WebSocket层**：状态转换广播
+8. **构建仪表盘UI**（待做）：React + TailwindCSS，三列看板，WebSocket 消费者
+9. ✅ **构建Codex适配器**：回退到 OpenAI SDK（`o4-mini`）
+10. **错误处理完善**（待做）：前端重连、更多边界情况
 
-步骤1-6可以不碰前端就完成。步骤7-8是视觉回报。
+步骤1-7和9的后端已完成。步骤8是视觉回报——前端仪表盘。
 
 ## 作业
 
